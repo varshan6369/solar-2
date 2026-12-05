@@ -1,0 +1,955 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import {
+  BODY_ORDER,
+  CELESTIAL_BODIES,
+  CelestialBodyId,
+  COMET_ORDER,
+  COMETS_BY_ID,
+  EXOTIC_BODIES_BY_ID,
+  EXOTIC_ORDER,
+  isCometId,
+  isExoticBodyId,
+  isMoonId,
+  isSpacecraftId,
+  MOONS_BY_ID,
+  REGIONS_BY_ID,
+  SPACECRAFT_BY_ID,
+  SPACECRAFT_ORDER,
+} from '../astronomy/planetsData';
+import { getExoticHeroStageSpec } from '../astronomy/galactic';
+import { GAS_CLOUDS_BY_ID, REAL_GAS_CLOUDS } from '../astronomy/gasClouds';
+import { MAJOR_CONSTELLATIONS } from '../astronomy/constellations';
+import { STELLAR_CATALOG, STELLAR_CATALOG_BY_ID } from '../astronomy/stellarCatalog';
+import { createInputController } from './inputController';
+import { createLabelProjector } from './labelProjector';
+import { createSolarScene } from './sceneSetup';
+import { startSimulationLoop } from './simulationTick';
+import {
+  CameraPresetKind,
+  CanvasRuntimeProps,
+  createSharedScratch,
+  isExoticView,
+  isDeepSpaceView,
+  MilkyWayZoomKind,
+  NeighborhoodWaypointRequest,
+  SeamlessHandoffState,
+  SolarSystemCanvasProps,
+  TON618_HERO_OFFSET,
+  TransitionState,
+  ViewMode,
+  WarpRequestState,
+} from './solarTypes';
+
+export type {
+  CameraMode,
+  CameraPresetKind,
+  DeepSpaceStage,
+  ExposureMode,
+  GraphicsTheme,
+  MilkyWayZoomKind,
+  NeighborhoodWaypointRequest,
+  SimulationSnapshot,
+  SolarSystemCanvasProps,
+  SpacetimeMatrixProbe,
+  ViewMode,
+} from './solarTypes';
+
+const ALL_LABEL_ITEMS: ReadonlyArray<{ id: CelestialBodyId; name: string; accent: string }> = [
+  ...BODY_ORDER.map((id) => ({
+    id: id as CelestialBodyId,
+    name: CELESTIAL_BODIES[id].name,
+    accent: CELESTIAL_BODIES[id].accentColor,
+  })),
+  ...Object.values(MOONS_BY_ID).map((m) => ({
+    id: m.id as CelestialBodyId,
+    name: m.name,
+    accent: m.color,
+  })),
+  ...SPACECRAFT_ORDER.map((id) => ({
+    id: id as CelestialBodyId,
+    name: id === 'iss' ? 'ISS' : id === 'jwst' ? 'JWST' : id === 'juno' ? 'Juno' : 'Voyager 1',
+    accent: '#A78BFA',
+  })),
+  ...COMET_ORDER.map((id) => ({
+    id: id as CelestialBodyId,
+    name: COMETS_BY_ID[id].name,
+    accent: COMETS_BY_ID[id].accentColor,
+  })),
+  { id: 'sagittarius-a', name: 'Sagittarius A* (Core)', accent: '#F59E0B' },
+  { id: 'solar-galactic', name: 'Solar System (Orion Spur)', accent: '#38BDF8' },
+  ...EXOTIC_ORDER.map((id) => ({
+    id: id as CelestialBodyId,
+    name: EXOTIC_BODIES_BY_ID[id].name,
+    accent: EXOTIC_BODIES_BY_ID[id].accentColor,
+  })),
+  { id: 'ton618', name: 'TON 618 (Quasar)', accent: '#F43F5E' },
+];
+
+const NON_SOL_STELLAR_CATALOG = STELLAR_CATALOG.filter((st) => st.id !== 'sol');
+
+const SolarSystemCanvasInner: React.FC<SolarSystemCanvasProps> = ({
+  viewMode,
+  cameraMode,
+  helicalMode,
+  graphicsTheme,
+  exposureMode,
+  selectedId,
+  selectedStellarId,
+  selectedLocalBodyId,
+  neighborhoodControls,
+  neighborhoodFlyNonce,
+  neighborhoodWaypoint,
+  exportPngNonce,
+  isPlaying,
+  speedDaysPerSec,
+  showOrbits,
+  showBelts,
+  showLabels,
+  showGravityWell,
+  showSpacetimeMatrix,
+  matrixMode,
+  matrixWarpStrength,
+  showVectors,
+  showConstellations,
+  showSolarFlares,
+  overviewNonce,
+  flyToNonce,
+  syncLiveNonce,
+  destinationWarpNonce,
+  cameraPresetRequest,
+  zoomRequest,
+  milkyWayZoomRequest,
+  epochJumpRequest,
+  onSelectBody,
+  onSelectStellarId,
+  onSelectLocalBody,
+  onAutoCaptureStellar,
+  onSolarBridgeHandoff,
+  onSimulationTick,
+  onFlySpeedChange,
+  onWarpProgress,
+}) => {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const stellarLabelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const stellarBridgeLabelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const gasCloudLabelRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const waypointLabelRef = useRef<HTMLSpanElement | null>(null);
+  const constellationLabelRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const hoveredLabelRef = useRef<CelestialBodyId | null>(null);
+  const hoveredStellarLabelRef = useRef<string | null>(null);
+  const hoveredBridgeLabelRef = useRef<string | null>(null);
+  const hoveredCloudLabelRef = useRef<string | null>(null);
+  const suppressLabelClickRef = useRef<boolean>(false);
+  const getSolarDirRef = useRef<() => { x: number; y: number; z: number }>(() => ({
+    x: 0.38,
+    y: 0.34,
+    z: 0.86,
+  }));
+  const getSolarDistRef = useRef<() => number>(() => 228);
+
+  const [hoveredBodyId, setHoveredBodyId] = useState<CelestialBodyId | null>(null);
+  const [hoveredStellarId, setHoveredStellarId] = useState<string | null>(null);
+  const [hoveredBridgeId, setHoveredBridgeId] = useState<string | null>(null);
+  const [hoveredCloudId, setHoveredCloudId] = useState<string | null>(null);
+  const [hoveredLocalBody, setHoveredLocalBody] = useState<{
+    id: string;
+    name: string;
+    sub: string;
+    accent: string;
+  } | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
+
+  const propsRef = useRef<CanvasRuntimeProps>({
+    viewMode,
+    cameraMode,
+    helicalMode,
+    graphicsTheme,
+    exposureMode,
+    selectedId,
+    selectedStellarId,
+    selectedLocalBodyId,
+    neighborhoodControls,
+    isPlaying,
+    speedDaysPerSec,
+    showOrbits,
+    showBelts,
+    showLabels,
+    showGravityWell,
+    showSpacetimeMatrix,
+    matrixMode,
+    matrixWarpStrength,
+    showVectors,
+    showConstellations,
+    showSolarFlares,
+    onSelectBody,
+    onSelectStellarId,
+    onSelectLocalBody,
+    onAutoCaptureStellar,
+    onSolarBridgeHandoff,
+    onSimulationTick,
+    onFlySpeedChange,
+    onWarpProgress,
+  });
+  propsRef.current = {
+    viewMode,
+    cameraMode,
+    helicalMode,
+    graphicsTheme,
+    exposureMode,
+    selectedId,
+    selectedStellarId,
+    selectedLocalBodyId,
+    neighborhoodControls,
+    isPlaying,
+    speedDaysPerSec,
+    showOrbits,
+    showBelts,
+    showLabels,
+    showGravityWell,
+    showSpacetimeMatrix,
+    matrixMode,
+    matrixWarpStrength,
+    showVectors,
+    showConstellations,
+    showSolarFlares,
+    onSelectBody,
+    onSelectStellarId,
+    onSelectLocalBody,
+    onAutoCaptureStellar,
+    onSolarBridgeHandoff,
+    onSimulationTick,
+    onFlySpeedChange,
+    onWarpProgress,
+  };
+
+  const transitionRef = useRef<TransitionState>({
+    active: false,
+    targetId: null,
+    stellarTargetId: null,
+    toOverview: false,
+    customPos: null,
+    customTarget: null,
+  });
+
+  const seamlessHandoffRef = useRef<SeamlessHandoffState>({
+    active: false,
+    toStage: 'neighborhood',
+    dirVec: { x: 0.38, y: 0.34, z: 0.86 },
+    targetStellarId: null,
+  });
+
+  const warpRequestRef = useRef<WarpRequestState>({
+    nonce: 0,
+    fromStage: 'solar',
+    toStage: 'solar',
+  });
+
+  const prevViewModeRef = useRef<ViewMode>(viewMode);
+  useEffect(() => {
+    if (viewMode !== prevViewModeRef.current) {
+      const prev = prevViewModeRef.current;
+      prevViewModeRef.current = viewMode;
+      // Clear stale hover state when switching view modes so tooltips never reference objects from another stage
+      hoveredLabelRef.current = null;
+      hoveredStellarLabelRef.current = null;
+      hoveredBridgeLabelRef.current = null;
+      hoveredCloudLabelRef.current = null;
+      setHoveredBodyId(null);
+      setHoveredStellarId(null);
+      setHoveredBridgeId(null);
+      setHoveredCloudId(null);
+      setHoveredLocalBody(null);
+      const sh = seamlessHandoffRef.current;
+      if (sh.active && sh.toStage === viewMode) {
+        return;
+      }
+      if (
+        sh.consumedStage === viewMode &&
+        typeof sh.consumedAt === 'number' &&
+        performance.now() - sh.consumedAt < 1500
+      ) {
+        sh.consumedStage = undefined;
+        sh.consumedAt = undefined;
+        return;
+      }
+      const isSolarNeighborPair =
+        (prev === 'solar' && viewMode === 'neighborhood') ||
+        (prev === 'neighborhood' && viewMode === 'solar');
+      if (isSolarNeighborPair) {
+        // Unified Solar <-> Neighborhood continuous space: never play warp-tunnel animations
+        seamlessHandoffRef.current = {
+          active: true,
+          toStage: viewMode as 'solar' | 'neighborhood',
+          dirVec: getSolarDirRef.current(),
+          targetStellarId: viewMode === 'neighborhood' ? propsRef.current.selectedStellarId : null,
+          preserveView: false,
+        };
+        transitionRef.current.active = false;
+      } else if (isDeepSpaceView(viewMode) || isDeepSpaceView(prev)) {
+        warpRequestRef.current = {
+          nonce: warpRequestRef.current.nonce + 1,
+          fromStage: prev,
+          toStage: viewMode,
+        };
+        transitionRef.current.active = false;
+      } else {
+        transitionRef.current = {
+          active: true,
+          targetId: null,
+          stellarTargetId: null,
+          localBodyTargetId: null,
+          toOverview: true,
+          customPos: null,
+          customTarget: null,
+        };
+      }
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (destinationWarpNonce > 0 && isDeepSpaceView(propsRef.current.viewMode)) {
+      warpRequestRef.current = {
+        nonce: warpRequestRef.current.nonce + 1,
+        fromStage: propsRef.current.viewMode,
+        toStage: propsRef.current.viewMode,
+      };
+      transitionRef.current.active = false;
+    }
+  }, [destinationWarpNonce]);
+
+  const prevLocalBodyRef = useRef<string | null>(selectedLocalBodyId);
+  useEffect(() => {
+    if (selectedLocalBodyId !== prevLocalBodyRef.current) {
+      prevLocalBodyRef.current = selectedLocalBodyId;
+      if (propsRef.current.viewMode === 'neighborhood' && selectedLocalBodyId && propsRef.current.selectedStellarId) {
+        transitionRef.current = {
+          active: true,
+          targetId: null,
+          stellarTargetId: propsRef.current.selectedStellarId,
+          localBodyTargetId: selectedLocalBodyId,
+          toOverview: false,
+          customPos: null,
+          customTarget: null,
+          protectUntil: transitionRef.current.protectUntil,
+        };
+      }
+    }
+  }, [selectedLocalBodyId]);
+
+  useEffect(() => {
+    if (neighborhoodFlyNonce > 0 && propsRef.current.viewMode === 'neighborhood') {
+      transitionRef.current = {
+        active: true,
+        targetId: null,
+        stellarTargetId: propsRef.current.selectedStellarId,
+        localBodyTargetId: propsRef.current.selectedLocalBodyId,
+        toOverview: !propsRef.current.selectedStellarId,
+        customPos: null,
+        customTarget: null,
+        protectUntil: performance.now() + 260,
+      };
+    }
+  }, [neighborhoodFlyNonce]);
+
+  const waypointRequestRef = useRef<NeighborhoodWaypointRequest | null>(null);
+  useEffect(() => {
+    if (neighborhoodWaypoint) {
+      waypointRequestRef.current = neighborhoodWaypoint;
+    }
+  }, [neighborhoodWaypoint]);
+
+  const exportPngNonceRef = useRef(0);
+  useEffect(() => {
+    if (exportPngNonce > 0) {
+      exportPngNonceRef.current = exportPngNonce;
+    }
+  }, [exportPngNonce]);
+
+  const prevSelectedRef = useRef<CelestialBodyId | null>(selectedId);
+  useEffect(() => {
+    if (selectedId !== prevSelectedRef.current) {
+      prevSelectedRef.current = selectedId;
+      if (selectedId) {
+        if (propsRef.current.cameraMode === 'orbit') {
+          transitionRef.current = {
+            active: true,
+            targetId: selectedId,
+            toOverview: false,
+            customPos: null,
+            customTarget: null,
+          };
+        }
+      } else if (
+        !seamlessHandoffRef.current.active &&
+        propsRef.current.viewMode !== 'neighborhood' &&
+        getSolarDistRef.current() <= 235
+      ) {
+        transitionRef.current = {
+          active: true,
+          targetId: null,
+          toOverview: true,
+          customPos: null,
+          customTarget: null,
+        };
+      }
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (flyToNonce > 0 && propsRef.current.selectedId) {
+      transitionRef.current = {
+        active: true,
+        targetId: propsRef.current.selectedId,
+        toOverview: false,
+        customPos: null,
+        customTarget: null,
+      };
+    }
+  }, [flyToNonce]);
+
+  useEffect(() => {
+    if (overviewNonce > 0) {
+      transitionRef.current = {
+        active: true,
+        targetId: null,
+        toOverview: true,
+        customPos: null,
+        customTarget: null,
+      };
+    }
+  }, [overviewNonce]);
+
+  const presetHandledRef = useRef(0);
+  useEffect(() => {
+    if (cameraPresetRequest && cameraPresetRequest.nonce > presetHandledRef.current) {
+      presetHandledRef.current = cameraPresetRequest.nonce;
+      const mode = propsRef.current.viewMode;
+      const preset = cameraPresetRequest.preset;
+      const pos = new THREE.Vector3();
+      if (preset === 'ton618-core') {
+        pos.copy(TON618_HERO_OFFSET);
+      } else if (preset === 'ton618-disk') {
+        pos.set(14, 3.2, 32);
+      } else if (preset === 'ton618-jet') {
+        pos.set(34, 58, 38);
+      } else if (
+        isExoticView(mode) &&
+        (preset === 'hero-core' || preset === 'hero-disk' || preset === 'hero-companion')
+      ) {
+        const spec = getExoticHeroStageSpec(mode);
+        if (spec) {
+          if (preset === 'hero-core') pos.copy(spec.presetCoreOffset);
+          else if (preset === 'hero-disk') pos.copy(spec.presetDiskOffset);
+          else pos.copy(spec.presetCompanionOffset);
+        } else {
+          pos.set(28, 16, 28);
+        }
+      } else {
+        const dist = mode === 'milkyway' ? 145 : mode === 'ton618' ? 84 : isExoticView(mode) ? 48 : 185;
+        if (preset === 'ecliptic-top') {
+          pos.set(0, dist * 1.15, 18);
+        } else if (preset === 'ecliptic-edge') {
+          pos.set(dist * 0.95, 14, dist * 0.65);
+        } else if (preset === 'north-pole') {
+          pos.set(16, dist * 0.85, -dist * 0.55);
+        } else {
+          pos.set(dist * 0.7, dist * 0.52, dist * 0.72);
+        }
+      }
+      transitionRef.current = {
+        active: true,
+        targetId: null,
+        toOverview: false,
+        customPos: pos,
+        customTarget: new THREE.Vector3(0, 0, 0),
+      };
+    }
+  }, [cameraPresetRequest]);
+
+  const zoomRequestRef = useRef<{ factor: number; nonce: number } | null>(null);
+  useEffect(() => {
+    if (zoomRequest) {
+      zoomRequestRef.current = zoomRequest;
+    }
+  }, [zoomRequest]);
+
+  const mwZoomRequestRef = useRef<{ kind: MilkyWayZoomKind; nonce: number } | null>(null);
+  useEffect(() => {
+    if (milkyWayZoomRequest) {
+      mwZoomRequestRef.current = milkyWayZoomRequest;
+    }
+  }, [milkyWayZoomRequest]);
+
+  const epochJumpRef = useRef<{ jd: number; nonce: number } | null>(null);
+  useEffect(() => {
+    if (epochJumpRequest) {
+      epochJumpRef.current = epochJumpRequest;
+    }
+  }, [epochJumpRequest]);
+
+  const syncLiveRequestedRef = useRef(0);
+  useEffect(() => {
+    if (syncLiveNonce > 0) {
+      syncLiveRequestedRef.current = syncLiveNonce;
+    }
+  }, [syncLiveNonce]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    let stopLoop: (() => void) | null = null;
+    let inputController: ReturnType<typeof createInputController> | null = null;
+    let labelProjector: ReturnType<typeof createLabelProjector> | null = null;
+    let sceneHandles: ReturnType<typeof createSolarScene> | null = null;
+
+    try {
+      setInitError(null);
+      const scratch = createSharedScratch();
+      const viewportEl: HTMLElement = viewportRef.current ?? container;
+
+      sceneHandles = createSolarScene({
+        container,
+        viewportEl,
+        propsRef,
+        transitionRef,
+        onContextLostChange: setContextLost,
+      });
+
+      const activeHandles = sceneHandles;
+      getSolarDirRef.current = () => {
+        if (!activeHandles.camera || !activeHandles.solarGroup) {
+          return { x: 0.38, y: 0.34, z: 0.86 };
+        }
+        const dx = activeHandles.camera.position.x - activeHandles.solarGroup.position.x;
+        const dy = activeHandles.camera.position.y - activeHandles.solarGroup.position.y;
+        const dz = activeHandles.camera.position.z - activeHandles.solarGroup.position.z;
+        const len = Math.hypot(dx, dy, dz);
+        if (!Number.isFinite(len) || len < 1e-4) return { x: 0.38, y: 0.34, z: 0.86 };
+        return { x: dx / len, y: dy / len, z: dz / len };
+      };
+      getSolarDistRef.current = () => {
+        if (!activeHandles.camera || !activeHandles.solarGroup) return 228;
+        const d = activeHandles.camera.position.distanceTo(activeHandles.solarGroup.position);
+        return Number.isFinite(d) ? d : 228;
+      };
+
+      inputController = createInputController({
+        sceneHandles: activeHandles,
+        propsRef,
+        transitionRef,
+        seamlessHandoffRef,
+        hoveredLabelRef,
+        hoveredStellarLabelRef,
+        hoveredBridgeLabelRef,
+        hoveredCloudLabelRef,
+        suppressLabelClickRef,
+        onHoveredBodyChange: setHoveredBodyId,
+        onHoveredStellarChange: setHoveredStellarId,
+        onHoveredBridgeChange: setHoveredBridgeId,
+        onHoveredGasCloudChange: setHoveredCloudId,
+        onHoveredLocalBodyChange: setHoveredLocalBody,
+        scratch,
+      });
+
+      labelProjector = createLabelProjector({
+        sceneHandles: activeHandles,
+        propsRef,
+        labelRefs,
+        stellarLabelRefs,
+        stellarBridgeLabelRefs,
+        gasCloudLabelRefs,
+        waypointLabelRef,
+        constellationLabelRefs,
+        scratch,
+      });
+
+      stopLoop = startSimulationLoop({
+        sceneHandles: activeHandles,
+        inputController,
+        labelProjector,
+        propsRef,
+        transitionRef,
+        seamlessHandoffRef,
+        warpRequestRef,
+        zoomRequestRef,
+        mwZoomRequestRef,
+        epochJumpRef,
+        syncLiveRequestedRef,
+        exportPngNonceRef,
+        waypointRequestRef,
+        scratch,
+      });
+    } catch (err) {
+      console.error('[SolarSystemCanvas] Failed to initialize 3D scene:', err);
+      setInitError(err instanceof Error ? err.message : 'Unable to initialize WebGL viewport.');
+      try {
+        stopLoop?.();
+        inputController?.dispose();
+        labelProjector?.dispose();
+        sceneHandles?.disposeScene();
+      } catch {
+        // Ignore secondary cleanup errors during failed initialization
+      }
+      stopLoop = null;
+      inputController = null;
+      labelProjector = null;
+      sceneHandles = null;
+    }
+
+    return () => {
+      getSolarDirRef.current = () => ({ x: 0.38, y: 0.34, z: 0.86 });
+      getSolarDistRef.current = () => 228;
+      try {
+        stopLoop?.();
+      } catch {
+        // Ignore loop shutdown errors
+      }
+      try {
+        inputController?.dispose();
+      } catch {
+        // Ignore input cleanup errors
+      }
+      try {
+        labelProjector?.dispose();
+      } catch {
+        // Ignore label cleanup errors
+      }
+      try {
+        sceneHandles?.disposeScene();
+      } catch {
+        // Ignore WebGL scene disposal errors
+      }
+    };
+  }, []);
+
+  const allLabelItems = ALL_LABEL_ITEMS;
+
+  const hoverInfo = (() => {
+    if (viewMode === 'neighborhood') {
+      if (hoveredLocalBody && hoveredLocalBody.id !== selectedLocalBodyId) {
+        return {
+          name: hoveredLocalBody.name,
+          sub: hoveredLocalBody.sub,
+          accent: hoveredLocalBody.accent,
+        };
+      }
+      if (hoveredStellarId && hoveredStellarId !== selectedStellarId) {
+        const st = STELLAR_CATALOG_BY_ID[hoveredStellarId];
+        if (st) {
+          const distStr =
+            neighborhoodControls.unitMode === 'pc'
+              ? `${st.distancePc.toFixed(2)} pc`
+              : `${st.distanceLy < 100 ? st.distanceLy.toFixed(2) : Math.round(st.distanceLy)} ly`;
+          return {
+            name: st.name,
+            sub: `${st.spectralClass} · ${distStr}`,
+            accent: st.accentColor,
+          };
+        }
+      }
+      if (hoveredCloudId) {
+        const cloud = GAS_CLOUDS_BY_ID[hoveredCloudId];
+        if (cloud) {
+          const distStr =
+            neighborhoodControls.unitMode === 'pc'
+              ? `${cloud.distancePc.toFixed(1)} pc`
+              : `${Math.round(cloud.distanceLy)} ly`;
+          return {
+            name: cloud.name,
+            sub: `${cloud.designation} · ${distStr} · ${cloud.temperatureK.toLocaleString('en-US')} K`,
+            accent: cloud.primaryColorHex,
+          };
+        }
+      }
+      return null;
+    }
+    if (viewMode === 'solar' && hoveredBridgeId) {
+      const st = STELLAR_CATALOG_BY_ID[hoveredBridgeId];
+      if (st) {
+        const distStr =
+          st.distanceLy < 100
+            ? `${st.distanceLy.toFixed(2)} ly`
+            : `${Math.round(st.distanceLy)} ly`;
+        return {
+          name: st.name,
+          sub: `${st.spectralClass} · ${distStr} · Click to fly`,
+          accent: st.accentColor,
+        };
+      }
+    }
+    if (!hoveredBodyId || hoveredBodyId === selectedId) return null;
+    if (hoveredBodyId in CELESTIAL_BODIES) {
+      const b = CELESTIAL_BODIES[hoveredBodyId as keyof typeof CELESTIAL_BODIES];
+      if (b) return { name: b.name, sub: b.classification, accent: b.accentColor };
+    }
+    if (isCometId(hoveredBodyId)) {
+      const c = COMETS_BY_ID[hoveredBodyId];
+      if (c) return { name: c.name, sub: c.classification, accent: c.accentColor };
+    }
+    if (isMoonId(hoveredBodyId)) {
+      const m = MOONS_BY_ID[hoveredBodyId];
+      if (m) {
+        const parentName = CELESTIAL_BODIES[m.parentId]?.name ?? m.parentId;
+        return {
+          name: m.name,
+          sub: `${m.classification} · ${parentName}`,
+          accent: m.color,
+        };
+      }
+    }
+    if (isSpacecraftId(hoveredBodyId)) {
+      const s = SPACECRAFT_BY_ID[hoveredBodyId];
+      if (s) return { name: s.name, sub: s.classification, accent: s.accentColor };
+    }
+    if (isExoticBodyId(hoveredBodyId)) {
+      const ex = EXOTIC_BODIES_BY_ID[hoveredBodyId];
+      if (ex) return { name: ex.name, sub: ex.classification, accent: ex.accentColor };
+    }
+    if (hoveredBodyId in REGIONS_BY_ID) {
+      const r = REGIONS_BY_ID[hoveredBodyId as keyof typeof REGIONS_BY_ID];
+      if (r) return { name: r.name, sub: r.classification, accent: r.accentColor };
+    }
+    return null;
+  })();
+
+  return (
+    <div ref={viewportRef} className="relative w-full h-full overflow-hidden bg-black">
+      <div ref={mountRef} className="absolute inset-0 w-full h-full" />
+
+      {/* Projected semantic DOM markers */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden z-10">
+        {STELLAR_CATALOG.map((st) => {
+          const isSelected = selectedStellarId === st.id;
+          const isHovered = hoveredStellarId === st.id;
+          const displayName = st.id === 'sol' ? 'Sol · You Are Here' : st.name;
+          return (
+            <button
+              key={`st:${st.id}`}
+              ref={(el) => {
+                stellarLabelRefs.current[st.id] = el;
+              }}
+              type="button"
+              data-testid={`stellar-label-${st.id}`}
+              onClick={() => {
+                if (suppressLabelClickRef.current) {
+                  suppressLabelClickRef.current = false;
+                  return;
+                }
+                onSelectStellarId(st.id);
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerEnter={() => {
+                hoveredStellarLabelRef.current = st.id;
+              }}
+              onPointerLeave={() => {
+                if (hoveredStellarLabelRef.current === st.id) hoveredStellarLabelRef.current = null;
+              }}
+              aria-label={`Inspect ${st.name}`}
+              style={{ opacity: 0, pointerEvents: 'none' }}
+              className={`absolute top-0 left-0 flex flex-col items-center gap-1 px-1.5 py-0.5 text-[11px] font-mono tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 whitespace-nowrap ${
+                isSelected
+                  ? 'text-amber-300 font-semibold'
+                  : isHovered
+                    ? 'text-sky-200 font-semibold'
+                    : 'text-slate-200 hover:text-white'
+              }`}
+            >
+              <span>{displayName}</span>
+              <span
+                aria-hidden="true"
+                className="block w-px h-2.5"
+                style={{
+                  backgroundColor: isSelected || isHovered ? st.accentColor : 'rgba(148,163,184,0.5)',
+                }}
+              />
+            </button>
+          );
+        })}
+        {NON_SOL_STELLAR_CATALOG.map((st) => {
+          const isHovered = viewMode === 'solar' && hoveredBridgeId === st.id;
+          const distLabel =
+            st.distanceLy < 100 ? `${st.distanceLy.toFixed(1)} ly` : `${Math.round(st.distanceLy)} ly`;
+          return (
+            <button
+              key={`bridge:${st.id}`}
+              ref={(el) => {
+                stellarBridgeLabelRefs.current[st.id] = el;
+              }}
+              type="button"
+              data-testid={`bridge-label-${st.id}`}
+              onClick={() => {
+                if (suppressLabelClickRef.current) {
+                  suppressLabelClickRef.current = false;
+                  return;
+                }
+                if (propsRef.current.viewMode !== 'solar') return;
+                const dirVec = getSolarDirRef.current();
+                seamlessHandoffRef.current = {
+                  active: true,
+                  toStage: 'neighborhood',
+                  dirVec,
+                  targetStellarId: st.id,
+                  preserveView: false,
+                };
+                propsRef.current.onSolarBridgeHandoff?.('neighborhood', dirVec, st.id, false);
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerEnter={() => {
+                hoveredBridgeLabelRef.current = st.id;
+              }}
+              onPointerLeave={() => {
+                if (hoveredBridgeLabelRef.current === st.id) {
+                  hoveredBridgeLabelRef.current = null;
+                }
+              }}
+              aria-label={`Fly to ${st.name} (${distLabel})`}
+              style={{ opacity: 0, pointerEvents: 'none' }}
+              className={`absolute top-0 left-0 flex flex-col items-center gap-0.5 px-1.5 py-0.5 text-[10.5px] font-mono tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 whitespace-nowrap ${
+                isHovered ? 'text-teal-200 font-semibold' : 'text-slate-200/90 hover:text-white'
+              }`}
+            >
+              <span>
+                {st.name}{' '}
+                <span className="text-slate-400 tabular-nums">{distLabel}</span>
+              </span>
+              <span
+                aria-hidden="true"
+                className="block w-px h-2"
+                style={{
+                  backgroundColor: isHovered ? st.accentColor : 'rgba(94, 234, 212, 0.45)',
+                }}
+              />
+            </button>
+          );
+        })}
+        {REAL_GAS_CLOUDS.map((cloud) => (
+          <span
+            key={`gc:${cloud.id}`}
+            ref={(el) => {
+              gasCloudLabelRefs.current[cloud.id] = el;
+            }}
+            data-testid={`gas-cloud-label-${cloud.id}`}
+            style={{ opacity: 0 }}
+            className="pointer-events-none absolute top-0 left-0 text-[10px] font-mono uppercase tracking-[0.12em] text-slate-300/80 whitespace-nowrap select-none"
+          >
+            {cloud.name} · {Math.round(cloud.distanceLy)} ly
+          </span>
+        ))}
+        <span
+          ref={waypointLabelRef}
+          style={{ opacity: 0 }}
+          className="pointer-events-none absolute top-0 left-0 px-2 py-0.5 text-[10px] font-mono uppercase tracking-wider text-teal-300 border border-teal-400/50 rounded bg-[#070B14] whitespace-nowrap select-none"
+        >
+          {neighborhoodWaypoint?.label ?? 'ICRS Waypoint'}
+        </span>
+        {MAJOR_CONSTELLATIONS.map((con) => (
+          <span
+            key={`con:${con.id}`}
+            ref={(el) => {
+              constellationLabelRefs.current[con.id] = el;
+            }}
+            data-testid={`constellation-label-${con.id}`}
+            style={{ opacity: 0 }}
+            className="pointer-events-none absolute top-0 left-0 text-[10px] font-mono uppercase tracking-[0.16em] text-sky-200/75 whitespace-nowrap select-none"
+          >
+            {con.name}
+          </span>
+        ))}
+        {allLabelItems.map((item) => {
+          const isSelected = selectedId === item.id;
+          const isHovered = hoveredBodyId === item.id;
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                labelRefs.current[item.id] = el;
+              }}
+              type="button"
+              onClick={() => {
+                if (suppressLabelClickRef.current) {
+                  suppressLabelClickRef.current = false;
+                  return;
+                }
+                onSelectBody(item.id);
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerEnter={() => {
+                hoveredLabelRef.current = item.id;
+              }}
+              onPointerLeave={() => {
+                if (hoveredLabelRef.current === item.id) hoveredLabelRef.current = null;
+              }}
+              aria-label={`Inspect ${item.name}`}
+              style={{ opacity: 0, pointerEvents: 'none' }}
+              className={`absolute top-0 left-0 flex flex-col items-center gap-1 px-1.5 py-0.5 text-[11px] font-mono tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 whitespace-nowrap ${
+                isSelected
+                  ? 'text-amber-300 font-semibold'
+                  : isHovered
+                    ? 'text-sky-200 font-semibold'
+                    : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <span>{item.name}</span>
+              <span
+                aria-hidden="true"
+                className="block w-px h-2.5"
+                style={{
+                  backgroundColor: isSelected || isHovered ? item.accent : 'rgba(148,163,184,0.45)',
+                }}
+              />
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Hover telemetry readout */}
+      {hoverInfo && (
+        <div
+          data-testid="hover-readout"
+          className="pointer-events-none fixed top-14 left-1/2 z-20 flex items-center gap-2 px-3 py-1 rounded-lg border border-slate-700/80 shadow-xl text-xs"
+          style={{
+            transform: 'translateX(-50%)',
+            backgroundColor: 'rgba(10, 14, 24, 0.94)',
+          }}
+        >
+          <span
+            aria-hidden="true"
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: hoverInfo.accent }}
+          />
+          <span className="font-display font-semibold text-white">{hoverInfo.name}</span>
+          <span className="text-slate-400">· {hoverInfo.sub}</span>
+        </div>
+      )}
+
+      {(contextLost || initError) && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/95 p-6 text-center">
+          <div className="max-w-sm border border-slate-800 bg-[#0B101B] p-6 rounded-xl space-y-3">
+            <h2 className="font-display text-lg font-semibold text-slate-100">
+              {initError ? '3D Viewport Unavailable' : '3D Viewport Paused'}
+            </h2>
+            <p className="text-sm text-slate-400">
+              {initError
+                ? initError
+                : 'The graphics context was temporarily suspended by the browser. Reloading or resuming will restore the Solar System viewport.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3.5 py-1.5 rounded-md border border-sky-400/50 bg-sky-500/20 text-xs font-medium text-sky-200 hover:bg-sky-500/30 transition-colors"
+            >
+              Reload Viewport
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const SolarSystemCanvas = React.memo(SolarSystemCanvasInner);

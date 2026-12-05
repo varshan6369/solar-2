@@ -1,0 +1,2656 @@
+import * as THREE from 'three';
+import {
+  CELESTIAL_BODIES,
+  CelestialBodyId,
+  EXOTIC_BODIES_BY_ID,
+  EXOTIC_ORDER,
+  isMoonId,
+  MOONS_BY_ID,
+  PLANET_ORDER,
+  SPACECRAFT_ORDER,
+} from '../astronomy/planetsData';
+import {
+  computeBodyAstrophysics,
+  computeCometState,
+  computePlanetState,
+  computeSolarBarycenterOffset,
+  computeSolarIrradianceWm2,
+  dateToJulianDate,
+  julianDateToDate,
+} from '../astronomy/ephemeris';
+import {
+  computeSolarGalacticPosition,
+  computeSpacetimeMetricTelemetry,
+  GalacticState,
+  getExoticHeroStageSpec,
+} from '../astronomy/galactic';
+import { eclipticToIcrsVec3 } from '../astronomy/coords';
+import { computeDynamicCameraFrustum, shouldUpdateCameraFrustum } from './cameraFrustum';
+import { InputController } from './inputController';
+import { createLabelProjector } from './labelProjector';
+import {
+  CLUSTER_CAPTURE_RADIUS_LY,
+  CLUSTER_ESCAPE_RADIUS_LY,
+  NEIGHBORHOOD_OVERVIEW_CAM_POS,
+  NEIGHBORHOOD_OVERVIEW_TARGET,
+} from './neighborhoodTier';
+import {
+  NEIGHBORHOOD_TO_SOLAR_ZOOM_THRESHOLD,
+  SOLAR_BRIDGE_FADE_END,
+  SOLAR_BRIDGE_FADE_START,
+  SOLAR_TO_NB_SCALE,
+  SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD,
+} from './solarSkyBridge';
+import { stellarAudio } from './stellarAudio';
+import {
+  CameraMode,
+  CanvasRuntimeProps,
+  HELICAL_APEX_DIR,
+  HELICAL_TRAIL_LEN,
+  isDeepSpaceView,
+  isExoticView,
+  MILKY_WAY_CAM_POS,
+  MILKY_WAY_TARGET,
+  MilkyWayZoomKind,
+  NeighborhoodWaypointRequest,
+  OVERVIEW_CAM_POS,
+  OVERVIEW_TARGET,
+  PLANET_MASS_WEIGHTS,
+  SeamlessHandoffState,
+  SharedScratch,
+  SolarSceneHandles,
+  SpacetimeMatrixProbe,
+  TON618_HERO_CAM_POS,
+  TON618_WORLD_POS,
+  TransitionState,
+  ViewMode,
+  WarpRequestState,
+  WarpState,
+} from './solarTypes';
+
+export interface SimulationLoopContext {
+  sceneHandles: SolarSceneHandles;
+  inputController: InputController;
+  labelProjector: ReturnType<typeof createLabelProjector>;
+  propsRef: { current: CanvasRuntimeProps };
+  transitionRef: { current: TransitionState };
+  seamlessHandoffRef: { current: SeamlessHandoffState };
+  warpRequestRef: { current: WarpRequestState };
+  zoomRequestRef: { current: { factor: number; nonce: number } | null };
+  mwZoomRequestRef: { current: { kind: MilkyWayZoomKind; nonce: number } | null };
+  epochJumpRef: { current: { jd: number; nonce: number } | null };
+  syncLiveRequestedRef: { current: number };
+  exportPngNonceRef: { current: number };
+  waypointRequestRef: { current: NeighborhoodWaypointRequest | null };
+  scratch: SharedScratch;
+}
+
+export function startSimulationLoop(ctx: SimulationLoopContext): () => void {
+  const {
+    sceneHandles,
+    inputController,
+    labelProjector,
+    propsRef,
+    transitionRef,
+    seamlessHandoffRef,
+    warpRequestRef,
+    zoomRequestRef,
+    mwZoomRequestRef,
+    epochJumpRef,
+    syncLiveRequestedRef,
+    exportPngNonceRef,
+    waypointRequestRef,
+    scratch,
+  } = ctx;
+
+  const {
+    prefersReducedMotion,
+    isSoftwareGl,
+    renderer,
+    scene,
+    camera,
+    composer,
+    bloomPass,
+    controls,
+    nebulaDome,
+    starfield,
+    solarGroup,
+    solarSkyBridge,
+    solarLight,
+    eclipticGrid,
+    gravityWell,
+    solarWind,
+    asteroidBelt,
+    kuiperBelt,
+    sun,
+    solarFlares,
+    planets,
+    comet,
+    spacecraft,
+    voyagerRayLine,
+    helicalGroup,
+    sunHelicalPositions,
+    sunHelicalGeo,
+    planetHelicalTrails,
+    spacetimeMatrix,
+    matrixWellsPool,
+    matrixWellsActive,
+    matrixCenterScratch,
+    warpStreaksAssembly,
+    initialJd,
+    latestStates,
+    latestPhysics,
+    latestExoticStates,
+    massInputs,
+    getMilkyWayStage,
+    ensureMilkyWayStage,
+    getTon618Stage,
+    ensureTon618Stage,
+    getNeighborhoodStage,
+    ensureNeighborhoodStage,
+    setHdrMsaaSamplesZero,
+  } = sceneHandles;
+
+  const { getBodyWorldPos, getRecommendedFocusDistance, projectAllLabels } = labelProjector;
+
+  // Pre-allocated scratch helpers specific to tick loop (zero per-frame GC)
+  const mwZoomDestPos = new THREE.Vector3();
+  const mwZoomDestTarget = new THREE.Vector3(0, 0, 0);
+  const helicalShiftBack = new THREE.Vector3();
+  const nbFlyStartPos = new THREE.Vector3();
+  const nbFlyStartTarget = new THREE.Vector3();
+  const nbFlyCtrlPos = new THREE.Vector3();
+  const nbFlyEndPos = new THREE.Vector3();
+  const nbFlyEndTarget = new THREE.Vector3();
+  const nbFlyDelta = new THREE.Vector3();
+  const nbFlySide = new THREE.Vector3();
+  const handoffDirScratch = new THREE.Vector3();
+  const handoffCamEndPos = new THREE.Vector3();
+  const handoffTargetZero = new THREE.Vector3(0, 0, 0);
+  const nbLocalCamScratch = new THREE.Vector3();
+  const nbWorldMemberScratch = new THREE.Vector3();
+  const nbWorldPrevMemberScratch = new THREE.Vector3();
+  const issLookScratch = new THREE.Vector3();
+  const junoFocusScratch = new THREE.Vector3();
+  const zoomDirScratch = new THREE.Vector3();
+  const zoomTargetDirScratch = new THREE.Vector3();
+  const zoomNextTargetScratch = new THREE.Vector3();
+  const nbFlyDirStart = new THREE.Vector3();
+  const nbFlyDirEnd = new THREE.Vector3();
+  let nbFlyUseLogRadial = false;
+  let nbFlyStartR = 1;
+  let nbFlyEndR = 1;
+  let pendingZoomLog = 0;
+  let handoffCooldownUntil = 0;
+  let prevSolarCamDist = 0;
+  let prevNbCamDist = 0;
+  let prevClusterDist = 0;
+  let lastCamNear = camera.near;
+  let lastCamFar = camera.far;
+  let showNbInSolarLatched = false;
+  let trackedLocalBodyKey: string | null = null;
+  let lastCapturedClusterId: string | null = null;
+  let prevClusterStellarId: string | null = null;
+  let solLockReleasedOuter = false;
+
+  let simJd = initialJd;
+  let latestBarycenter = sceneHandles.latestBarycenter;
+  let galacticPhaseRad = 0.68;
+  let galacticTimeMyr = 0;
+  let latestMatrixProbe: SpacetimeMatrixProbe | null = null;
+
+  let helicalSampleAccum = 0;
+  let helicalInitialized = false;
+  function pushHelicalSample() {
+    if (!helicalInitialized) {
+      helicalInitialized = true;
+      for (let i = 0; i < HELICAL_TRAIL_LEN; i++) {
+        sunHelicalPositions[i * 3] = solarGroup.position.x;
+        sunHelicalPositions[i * 3 + 1] = solarGroup.position.y;
+        sunHelicalPositions[i * 3 + 2] = solarGroup.position.z;
+      }
+      for (const id of PLANET_ORDER) {
+        const p = planets[id];
+        const trail = planetHelicalTrails[id];
+        if (!p?.root || !trail) continue;
+        p.root.getWorldPosition(scratch.vec);
+        const arr = trail.positions;
+        for (let i = 0; i < HELICAL_TRAIL_LEN; i++) {
+          arr[i * 3] = scratch.vec.x;
+          arr[i * 3 + 1] = scratch.vec.y;
+          arr[i * 3 + 2] = scratch.vec.z;
+        }
+        trail.geo.attributes.position.needsUpdate = true;
+      }
+      sunHelicalGeo.attributes.position.needsUpdate = true;
+      return;
+    }
+
+    sunHelicalPositions.copyWithin(0, 3);
+    const lastIdx = (HELICAL_TRAIL_LEN - 1) * 3;
+    sunHelicalPositions[lastIdx] = solarGroup.position.x;
+    sunHelicalPositions[lastIdx + 1] = solarGroup.position.y;
+    sunHelicalPositions[lastIdx + 2] = solarGroup.position.z;
+    sunHelicalGeo.attributes.position.needsUpdate = true;
+
+    for (const id of PLANET_ORDER) {
+      const p = planets[id];
+      const trail = planetHelicalTrails[id];
+      if (!p?.root || !trail) continue;
+      p.root.getWorldPosition(scratch.vec);
+      trail.positions.copyWithin(0, 3);
+      trail.positions[lastIdx] = scratch.vec.x;
+      trail.positions[lastIdx + 1] = scratch.vec.y;
+      trail.positions[lastIdx + 2] = scratch.vec.z;
+      trail.geo.attributes.position.needsUpdate = true;
+    }
+  }
+
+  let frameId = 0;
+  let disposed = false;
+  let consecutiveFrameErrors = 0;
+  let lastTime = performance.now();
+  let elapsedVisual = 0;
+  let ambientTime = 0;
+  let lastHudEmit = 0;
+  let slowFrameAccumMs = 0;
+  let slowFrameCount = 0;
+  let adaptiveTier = 0; // 0 = default (up to 1.5 DPR + bloom), 1 = 1.0 DPR + bloom, 2 = 1.0 DPR direct render
+  let isTabHidden = typeof document !== 'undefined' ? document.hidden : false;
+  let lastSyncHandled = syncLiveRequestedRef.current;
+  let lastExportPngHandled = exportPngNonceRef.current;
+  let lastWaypointHandled = 0;
+  let lastZoomHandled = 0;
+  let lastMwZoomHandled = 0;
+  let lastEpochHandled = 0;
+  let lastWarpHandled = 0;
+  let trackedId: CelestialBodyId | null = null;
+  let prevHelical = propsRef.current.helicalMode;
+  let prevCamMode: CameraMode = propsRef.current.cameraMode;
+  let prevQuality: 'high' | 'balanced' = propsRef.current.neighborhoodControls.quality;
+  let nbFlyActive = false;
+  let nbFlyElapsed = 0;
+  let nbFlyTargetKey = '';
+  let nbFlyDuration = 2.4;
+  let nbFlyUseStreaks = false;
+  let nbFlyShouldChime = false;
+  let constellationsOpacity =
+    propsRef.current.viewMode === 'milkyway' && propsRef.current.showConstellations ? 1 : 0;
+  let solarFlaresOpacity = propsRef.current.showSolarFlares ? 1 : 0;
+  let currentExposure = 1.04;
+
+  const warpState: WarpState = {
+    active: false,
+    fromStage: 'solar',
+    toStage: 'solar',
+    progress: 0,
+    duration: 3.6,
+    startPos: OVERVIEW_CAM_POS.clone(),
+    startTarget: OVERVIEW_TARGET.clone(),
+    ctrl1: new THREE.Vector3(),
+    ctrl2: new THREE.Vector3(),
+  };
+
+  const resolveStageAnchorAndCam = (
+    stage: ViewMode,
+    outTarget: THREE.Vector3,
+    outCam: THREE.Vector3
+  ) => {
+    if (stage === 'neighborhood') {
+      outTarget.copy(NEIGHBORHOOD_OVERVIEW_TARGET);
+      outCam.copy(NEIGHBORHOOD_OVERVIEW_CAM_POS);
+    } else if (stage === 'ton618') {
+      outTarget.copy(TON618_WORLD_POS);
+      outCam.copy(TON618_HERO_CAM_POS);
+    } else if (isExoticView(stage)) {
+      const hSpec = getExoticHeroStageSpec(stage);
+      outTarget.copy(hSpec.stagePos);
+      outCam.copy(hSpec.stagePos).add(hSpec.heroCamOffset);
+    } else if (stage === 'milkyway') {
+      outTarget.copy(MILKY_WAY_TARGET);
+      outCam.copy(MILKY_WAY_CAM_POS);
+    } else {
+      outTarget.copy(solarGroup.position);
+      outCam.copy(OVERVIEW_CAM_POS).add(solarGroup.position);
+    }
+  };
+  let lastWarpEmit = 0;
+
+  function afterDraw(cb: () => void) {
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        frameId = window.setTimeout(cb, 80);
+      }
+    };
+    frameId = window.setTimeout(poll, 5);
+  }
+
+  function renderFrame() {
+    if (composer) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+    }
+  }
+
+  function tick() {
+    if (disposed || !propsRef.current) return;
+    if (isTabHidden) return;
+
+    try {
+    const now = performance.now();
+    const frameElapsedMs = now - lastTime;
+    const rawDt = Math.min(0.1, Math.max(0.001, frameElapsedMs / 1000));
+    lastTime = now;
+
+    // Responsive 2-step adaptive quality on constrained GPUs (keeps bloom active so brightness never pops):
+    // Tier 1: drop DPR to 1.0 after ~0.5s sustained < 29 FPS; Tier 2: drop DPR to 0.85 & MSAA -> 0 after another ~0.6s < 26 FPS.
+    if (!isSoftwareGl && frameElapsedMs < 500) {
+      if (adaptiveTier === 0 && frameElapsedMs > 34) {
+        slowFrameAccumMs += frameElapsedMs;
+        slowFrameCount++;
+        if (slowFrameCount >= 12 && slowFrameAccumMs >= 450) {
+          slowFrameAccumMs = 0;
+          slowFrameCount = 0;
+          adaptiveTier = 1;
+          if (renderer.getPixelRatio() > 1) {
+            renderer.setPixelRatio(1);
+            composer?.setPixelRatio(1);
+            if (bloomPass) {
+              const w = renderer.domElement.clientWidth || window.innerWidth;
+              const h = renderer.domElement.clientHeight || window.innerHeight;
+              bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+            }
+          }
+        }
+      } else if (adaptiveTier === 1 && frameElapsedMs > 38) {
+        slowFrameAccumMs += frameElapsedMs;
+        slowFrameCount++;
+        if (slowFrameCount >= 14 && slowFrameAccumMs >= 580) {
+          slowFrameAccumMs = 0;
+          slowFrameCount = 0;
+          adaptiveTier = 2;
+          setHdrMsaaSamplesZero();
+          if (renderer.getPixelRatio() > 0.85) {
+            renderer.setPixelRatio(0.85);
+            composer?.setPixelRatio(0.85);
+            if (bloomPass) {
+              const w = renderer.domElement.clientWidth || window.innerWidth;
+              const h = renderer.domElement.clientHeight || window.innerHeight;
+              bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.45)), Math.max(1, Math.floor(h * 0.45)));
+            }
+          }
+        }
+      } else if (frameElapsedMs <= 28) {
+        slowFrameAccumMs = 0;
+        slowFrameCount = 0;
+      }
+    }
+
+    const {
+      viewMode: curViewMode,
+      cameraMode: curCamMode,
+      helicalMode: curHelical,
+      graphicsTheme: curTheme,
+      exposureMode: curExposureMode,
+      selectedId: curSelected,
+      isPlaying: playing,
+      speedDaysPerSec: speedDays,
+      showOrbits: orbitsVis,
+      showBelts: beltsVis,
+      showLabels: labelsVis,
+      showGravityWell: gravWellVis,
+      showSpacetimeMatrix: matrixVis,
+      matrixMode: curMatrixMode,
+      matrixWarpStrength: matrixWarp,
+      showVectors: vectorsVis,
+      showConstellations: constellVis,
+      showSolarFlares: flaresVis,
+      onSimulationTick: emitTick,
+    } = propsRef.current;
+
+    const hoveredId = inputController.pollHover(now);
+    const hoveredStellarId = inputController.getHoveredStellarId();
+    const hoveredBridgeId = inputController.getHoveredBridgeId();
+    const hoveredCloudId = inputController.getHoveredGasCloudId();
+    const hoveredLocalBodyId = inputController.getHoveredLocalBodyId();
+    const nbControls = propsRef.current.neighborhoodControls;
+
+    if (!prefersReducedMotion) {
+      ambientTime += rawDt;
+    }
+
+    if (!isSoftwareGl && curViewMode === 'neighborhood' && nbControls.quality !== prevQuality) {
+      prevQuality = nbControls.quality;
+      const nextRatio =
+        nbControls.quality === 'high' && adaptiveTier === 0
+          ? Math.min(window.devicePixelRatio, 1.5)
+          : 1;
+      renderer.setPixelRatio(nextRatio);
+      if (composer) {
+        composer.setPixelRatio(nextRatio);
+      }
+    }
+
+    // Apply Color / Graphics Theme + Exposure Adaptation + Vacuum Dome + Scintillation Starfield
+    const isVibrant = curTheme === 'vibrant';
+    const isSpectral = curTheme === 'spectral';
+    const themeIntensity = isVibrant ? 1.24 : isSpectral ? 1.14 : 1.0;
+    const baseExposure =
+      curViewMode === 'neighborhood'
+        ? nbControls.exposure
+        : isVibrant
+          ? 1.12
+          : isSpectral
+            ? 1.08
+            : 1.02;
+    let targetExposure = baseExposure;
+    if (curExposureMode === 'physical-irradiance' && curViewMode === 'solar') {
+      let refAU = 1.0;
+      if (curSelected === 'sun') {
+        refAU = 0.35;
+      } else if (curSelected && curSelected in planets) {
+        refAU = latestStates[curSelected]?.distanceAU ?? 1.0;
+      } else if (curSelected === 'comet') {
+        refAU = latestStates.comet?.distanceAU ?? 1.0;
+      } else if (curSelected && isMoonId(curSelected)) {
+        const parentId = MOONS_BY_ID[curSelected]?.parentId;
+        refAU = (parentId ? latestStates[parentId]?.distanceAU : undefined) ?? 1.0;
+      }
+      const irr = computeSolarIrradianceWm2(refAU);
+      const logScale = Math.log10(1361 / Math.max(0.5, irr));
+      targetExposure = THREE.MathUtils.clamp(baseExposure + logScale * 0.24, 0.7, 1.86);
+    }
+    currentExposure = THREE.MathUtils.damp(currentExposure, targetExposure, 5.0, rawDt);
+    renderer.toneMappingExposure = currentExposure;
+
+    nebulaDome.material.uniforms.uIntensity.value = isVibrant ? 1.18 : isSpectral ? 1.06 : 0.88;
+    nebulaDome.material.uniforms.uTintShift.value = isSpectral ? 1.0 : 0.0;
+    nebulaDome.material.uniforms.uTime.value = ambientTime;
+    if (bloomPass) {
+      bloomPass.strength =
+        curViewMode === 'neighborhood'
+          ? nbControls.bloom
+          : isVibrant
+            ? 0.56
+            : isSpectral
+              ? 0.48
+              : 0.36;
+    }
+
+    // Hold camera safely at the boundary while waiting for React to commit a seamless stage handoff
+    const awaitingPreserveHandoff =
+      seamlessHandoffRef.current.active &&
+      seamlessHandoffRef.current.preserveView &&
+      seamlessHandoffRef.current.toStage !== curViewMode;
+
+    // Handle interactive Zoom Handle clicks + normalized capture-phase mouse/trackpad wheel zoom
+    if (zoomRequestRef.current && zoomRequestRef.current.nonce !== lastZoomHandled) {
+      lastZoomHandled = zoomRequestRef.current.nonce;
+      const factor = zoomRequestRef.current.factor;
+      if (
+        transitionRef.current.active &&
+        (!transitionRef.current.protectUntil || now > transitionRef.current.protectUntil)
+      ) {
+        transitionRef.current.active = false;
+        transitionRef.current.toOverview = false;
+      }
+      if (curCamMode === 'free') {
+        const nextSpeed = Math.max(
+          0.5,
+          Math.min(240, inputController.getFreeFlySpeed() * (factor < 1 ? 1.35 : 0.74))
+        );
+        inputController.setFreeFlySpeed(nextSpeed);
+        propsRef.current.onFlySpeedChange?.(nextSpeed);
+      } else if (!awaitingPreserveHandoff) {
+        pendingZoomLog = THREE.MathUtils.clamp(pendingZoomLog + Math.log(factor), -1.1, 1.1);
+      }
+    }
+
+    const wheelLogRaw = inputController.consumeOrbitZoomLog();
+    if (curCamMode === 'orbit' && !warpState.active && Math.abs(wheelLogRaw) > 1e-5) {
+      // Continuous zone zoom multiplier matched seamlessly at 760 units <-> 1.52 ly (both = 1.25x)
+      let zoneMult = 1.0;
+      if (curViewMode === 'solar') {
+        const dSun = scratch.delta.subVectors(camera.position, solarGroup.position).length();
+        zoneMult = 1.0 + THREE.MathUtils.smoothstep(dSun, 220, SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD) * 0.25;
+      } else if (curViewMode === 'neighborhood') {
+        const dOrig = camera.position.length();
+        if (propsRef.current.selectedLocalBodyId) {
+          zoneMult = 0.9;
+        } else if (propsRef.current.selectedStellarId && propsRef.current.selectedStellarId !== 'sol') {
+          zoneMult = 1.05;
+        } else {
+          zoneMult = 1.25 + THREE.MathUtils.smoothstep(dOrig, 6, 480) * 0.35;
+        }
+      }
+      pendingZoomLog = THREE.MathUtils.clamp(
+        pendingZoomLog + wheelLogRaw * zoneMult,
+        -0.85,
+        0.85
+      );
+    } else if (warpState.active) {
+      pendingZoomLog = 0;
+    }
+
+    if (curCamMode === 'orbit' && !warpState.active && !awaitingPreserveHandoff && Math.abs(pendingZoomLog) > 1e-4) {
+      const stepFraction = 1 - Math.exp(-14.0 * rawDt);
+      // Framerate-consistent per-frame radial log cap (0.14 at 60 FPS, scales up smoothly on lower FPS)
+      const maxStepLog = Math.min(0.32, 0.14 * Math.max(1.0, rawDt * 40.0));
+      const stepLog = THREE.MathUtils.clamp(pendingZoomLog * stepFraction, -maxStepLog, maxStepLog);
+      pendingZoomLog -= stepLog;
+      if (Math.abs(pendingZoomLog) < 1e-4) pendingZoomLog = 0;
+      scratch.delta.subVectors(camera.position, controls.target);
+      const curDist = Math.max(0.05, scratch.delta.length());
+      const minZoomDist =
+        curViewMode === 'neighborhood'
+          ? 0.05
+          : curSelected === 'sun' || controls.target.distanceTo(solarGroup.position) < 6.5
+            ? CELESTIAL_BODIES.sun.sceneRadius * 1.65
+            : 0.45;
+      const maxZoomDist =
+        curViewMode === 'solar' ? 810 : curViewMode === 'neighborhood' ? 2600 : 4200;
+      const nextLen = Math.max(minZoomDist, Math.min(maxZoomDist, curDist * Math.exp(stepLog)));
+      scratch.delta.setLength(nextLen);
+      camera.position.copy(controls.target).add(scratch.delta);
+    }
+
+    // Handle explicit Milky Way Zoom In / Zoom Out from Milky Way transitions
+    if (mwZoomRequestRef.current && mwZoomRequestRef.current.nonce !== lastMwZoomHandled) {
+      lastMwZoomHandled = mwZoomRequestRef.current.nonce;
+      const kind = mwZoomRequestRef.current.kind;
+      if (kind === 'core') {
+        mwZoomDestPos.set(12, 24, 34);
+      } else if (kind === 'disk') {
+        mwZoomDestPos.copy(MILKY_WAY_CAM_POS);
+      } else if (kind === 'halo') {
+        mwZoomDestPos.set(95, 245, 380);
+      } else {
+        scratch.delta.copy(camera.position);
+        if (scratch.delta.lengthSq() < 4) {
+          scratch.delta.copy(MILKY_WAY_CAM_POS);
+        }
+        const curLen = scratch.delta.length();
+        const nextLen =
+          kind === 'out'
+            ? Math.min(1380, Math.max(95, curLen * 1.72))
+            : Math.max(16, curLen * 0.56);
+        scratch.delta.normalize().multiplyScalar(nextLen);
+        if (kind === 'out' && scratch.delta.y < nextLen * 0.36) {
+          scratch.delta.y = nextLen * 0.42;
+          scratch.delta.setLength(nextLen);
+        }
+        mwZoomDestPos.copy(scratch.delta);
+      }
+      mwZoomDestTarget.set(0, 0, 0);
+      transitionRef.current = {
+        active: true,
+        targetId: null,
+        toOverview: false,
+        customPos: mwZoomDestPos,
+        customTarget: mwZoomDestTarget,
+      };
+    }
+
+    // Handle interactive Epoch Scrubber Handle jumps
+    if (epochJumpRef.current && epochJumpRef.current.nonce !== lastEpochHandled) {
+      lastEpochHandled = epochJumpRef.current.nonce;
+      simJd = epochJumpRef.current.jd;
+    }
+
+    // Handle direct Present-Location -> Next-Location Deep-Space Transit Requests
+    if (warpRequestRef.current.nonce !== lastWarpHandled) {
+      lastWarpHandled = warpRequestRef.current.nonce;
+      const req = warpRequestRef.current;
+      warpState.active = true;
+      warpState.fromStage = req.fromStage;
+      warpState.toStage = req.toStage;
+      warpState.progress = 0;
+      trackedId = null;
+      transitionRef.current.active = false;
+
+      warpState.startPos.copy(camera.position);
+      if (curCamMode === 'free') {
+        camera.getWorldDirection(scratch.forward);
+        warpState.startTarget.copy(camera.position).addScaledVector(scratch.forward, 45);
+      } else {
+        warpState.startTarget.copy(controls.target);
+      }
+
+      resolveStageAnchorAndCam(req.toStage, scratch.warpEndTarget, scratch.warpEndCam);
+      scratch.warpDir.subVectors(scratch.warpEndCam, warpState.startPos);
+      const chordLen = scratch.warpDir.length();
+      warpState.duration = THREE.MathUtils.clamp(1.8 + chordLen / 420, 1.9, 4.2);
+
+      if (chordLen > 1) {
+        scratch.warpSide.crossVectors(scratch.warpDir, scratch.up);
+        if (scratch.warpSide.lengthSq() < 1e-4) scratch.warpSide.set(1, 0, 0);
+        else scratch.warpSide.normalize();
+        const arcLift = Math.min(260, chordLen * 0.16);
+        const arcSide = Math.min(220, chordLen * 0.14);
+        warpState.ctrl1
+          .copy(warpState.startPos)
+          .addScaledVector(scratch.warpDir, 0.3)
+          .addScaledVector(scratch.up, arcLift)
+          .addScaledVector(scratch.warpSide, arcSide);
+        warpState.ctrl2
+          .copy(warpState.startPos)
+          .addScaledVector(scratch.warpDir, 0.72)
+          .addScaledVector(scratch.up, arcLift * 0.85)
+          .addScaledVector(scratch.warpSide, -arcSide * 0.65);
+      } else {
+        warpState.ctrl1.copy(warpState.startPos);
+        warpState.ctrl2.copy(scratch.warpEndCam);
+      }
+
+      if (req.fromStage === 'neighborhood' || req.toStage === 'neighborhood') {
+        stellarAudio.playWarpWhoosh();
+      }
+
+      propsRef.current.onWarpProgress?.({
+        active: true,
+        progress: 0,
+        fromStage: req.fromStage,
+        toStage: req.toStage,
+      });
+    }
+
+    // Execute Seamless Solar <-> Neighborhood coordinate handoff BEFORE computing distances/frustum
+    // so Solar units (e.g. 760) are never briefly interpreted as 760 light-years on the transition frame.
+    const pendingHandoff = seamlessHandoffRef.current;
+    if (
+      pendingHandoff.active &&
+      ((curViewMode === 'neighborhood' && pendingHandoff.toStage === 'neighborhood') ||
+        (curViewMode === 'solar' && pendingHandoff.toStage === 'solar'))
+    ) {
+      pendingHandoff.active = false;
+      pendingHandoff.consumedStage = curViewMode as 'solar' | 'neighborhood';
+      pendingHandoff.consumedAt = now;
+      warpState.active = false;
+      warpStreaksAssembly.warpStreaks.visible = false;
+      nbFlyActive = false;
+      nbFlyTargetKey = '';
+      trackedId = null;
+      trackedLocalBodyKey = null;
+
+      if (pendingHandoff.preserveView) {
+        pendingZoomLog = THREE.MathUtils.clamp(pendingZoomLog, -0.45, 0.45);
+        handoffCooldownUntil = now + 150;
+      } else {
+        pendingZoomLog = 0;
+        inputController.clearOrbitZoomLog();
+        handoffCooldownUntil = now + 600;
+      }
+
+      const prevDamping = controls.enableDamping;
+      controls.enableDamping = false;
+
+      if (pendingHandoff.preserveView) {
+        if (curViewMode === 'neighborhood') {
+          camera.position.sub(solarGroup.position).divideScalar(SOLAR_TO_NB_SCALE);
+          controls.target.sub(solarGroup.position).divideScalar(SOLAR_TO_NB_SCALE);
+          // Only clamp extreme outliers; allow smooth momentum past 1.52 ly without snapping backwards
+          const nbDist = camera.position.length();
+          if (!Number.isFinite(nbDist) || nbDist < 1.38 || nbDist > 2.2) {
+            handoffDirScratch.set(
+              pendingHandoff.dirVec.x,
+              pendingHandoff.dirVec.y,
+              pendingHandoff.dirVec.z
+            );
+            if (handoffDirScratch.lengthSq() < 1e-6) handoffDirScratch.set(0.38, 0.34, 0.86);
+            handoffDirScratch.normalize();
+            const safeDist = Number.isFinite(nbDist)
+              ? THREE.MathUtils.clamp(nbDist, 1.42, 1.95)
+              : SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD / SOLAR_TO_NB_SCALE;
+            camera.position.copy(handoffDirScratch).multiplyScalar(safeDist);
+          }
+          if (controls.target.length() > 1.2) {
+            controls.target.set(0, 0, 0);
+          }
+          controls.minDistance = 0.05;
+          controls.maxDistance = 2600;
+        } else {
+          camera.position.multiplyScalar(SOLAR_TO_NB_SCALE).add(solarGroup.position);
+          controls.target.multiplyScalar(SOLAR_TO_NB_SCALE).add(solarGroup.position);
+          const distBack = camera.position.distanceTo(solarGroup.position);
+          if (!Number.isFinite(distBack) || distBack < 500 || distBack > 745) {
+            handoffDirScratch.set(
+              pendingHandoff.dirVec.x,
+              pendingHandoff.dirVec.y,
+              pendingHandoff.dirVec.z
+            );
+            if (handoffDirScratch.lengthSq() < 1e-6) handoffDirScratch.set(0.38, 0.34, 0.86);
+            handoffDirScratch.normalize();
+            const safeBack = Number.isFinite(distBack)
+              ? THREE.MathUtils.clamp(distBack, 540, 710)
+              : NEIGHBORHOOD_TO_SOLAR_ZOOM_THRESHOLD * SOLAR_TO_NB_SCALE;
+            camera.position.copy(solarGroup.position).addScaledVector(handoffDirScratch, safeBack);
+          }
+          showNbInSolarLatched = camera.position.distanceTo(solarGroup.position) >= 285;
+          controls.minDistance = 0.45;
+          controls.maxDistance = 810;
+        }
+        if (curCamMode === 'orbit') {
+          controls.update();
+        }
+      } else {
+        transitionRef.current.protectUntil = now + 600;
+        handoffDirScratch.set(
+          pendingHandoff.dirVec.x,
+          pendingHandoff.dirVec.y,
+          pendingHandoff.dirVec.z
+        );
+        if (handoffDirScratch.lengthSq() < 1e-6) {
+          handoffDirScratch.set(0.38, 0.34, 0.86);
+        }
+        handoffDirScratch.normalize();
+
+        if (curViewMode === 'neighborhood') {
+          if (pendingHandoff.targetStellarId) {
+            camera.position.copy(handoffDirScratch).multiplyScalar(7.2);
+            controls.target.set(0, 0, 0);
+            if (curCamMode === 'free') {
+              camera.lookAt(0, 0, 0);
+              inputController.syncLookAnglesFromCamera();
+            } else {
+              controls.update();
+            }
+            transitionRef.current.active = true;
+            transitionRef.current.targetId = null;
+            transitionRef.current.stellarTargetId = pendingHandoff.targetStellarId;
+            transitionRef.current.localBodyTargetId = null;
+            transitionRef.current.toOverview = false;
+            transitionRef.current.customTarget = null;
+            transitionRef.current.customPos = null;
+          } else {
+            camera.position.copy(NEIGHBORHOOD_OVERVIEW_CAM_POS);
+            controls.target.copy(NEIGHBORHOOD_OVERVIEW_TARGET);
+            if (curCamMode === 'free') {
+              camera.lookAt(NEIGHBORHOOD_OVERVIEW_TARGET);
+              inputController.syncLookAnglesFromCamera();
+            } else {
+              controls.update();
+            }
+            transitionRef.current.active = false;
+          }
+        } else {
+          camera.position.copy(solarGroup.position).addScaledVector(handoffDirScratch, 240);
+          controls.target.copy(solarGroup.position);
+          if (curCamMode === 'free') {
+            camera.lookAt(solarGroup.position);
+            inputController.syncLookAnglesFromCamera();
+          } else {
+            controls.update();
+          }
+          handoffTargetZero.copy(solarGroup.position);
+          handoffCamEndPos.copy(solarGroup.position).addScaledVector(handoffDirScratch, 185);
+          transitionRef.current.active = true;
+          transitionRef.current.targetId = null;
+          transitionRef.current.stellarTargetId = null;
+          transitionRef.current.localBodyTargetId = null;
+          transitionRef.current.toOverview = false;
+          transitionRef.current.customTarget = handoffTargetZero;
+          transitionRef.current.customPos = handoffCamEndPos;
+        }
+      }
+      controls.enableDamping = prevDamping;
+      prevSolarCamDist = camera.position.distanceTo(solarGroup.position);
+      prevNbCamDist = camera.position.length();
+      // Force fresh frustum update immediately below for the newly scaled camera coordinates
+      lastCamNear = -1;
+      lastCamFar = -1;
+    }
+
+    const isNeighborhood = curViewMode === 'neighborhood';
+    const isGalaxy = curViewMode === 'milkyway';
+    const isTon618 = curViewMode === 'ton618';
+    const isExoticHero = isExoticView(curViewMode);
+    const isDeepSpace = isDeepSpaceView(curViewMode);
+    const isWarping = warpState.active;
+    const camDistOrigin = camera.position.length();
+    const solarCamDistSun = handoffDirScratch.subVectors(camera.position, solarGroup.position).length();
+    // Hysteresis prevents damped zoom from chattering showNbInSolar on/off at the Heliopause boundary
+    if (curViewMode !== 'solar' || isWarping) {
+      showNbInSolarLatched = false;
+    } else if (!showNbInSolarLatched && solarCamDistSun >= 285) {
+      showNbInSolarLatched = true;
+    } else if (showNbInSolarLatched && solarCamDistSun < 252) {
+      showNbInSolarLatched = false;
+    }
+    const showNbInSolar = showNbInSolarLatched;
+
+    // Calm, proportional radial zoomSpeed curve + surface clearance across Solar System -> Heliosphere -> Neighborhood
+    if (curCamMode === 'orbit') {
+      if (curViewMode === 'solar') {
+        controls.maxDistance = 810;
+        const bodySpec =
+          curSelected && curSelected in CELESTIAL_BODIES
+            ? CELESTIAL_BODIES[curSelected as keyof typeof CELESTIAL_BODIES]
+            : null;
+        if (curSelected === 'sun' || (!curSelected && controls.target.distanceTo(solarGroup.position) < 6.5)) {
+          controls.minDistance = CELESTIAL_BODIES.sun.sceneRadius * 1.65;
+        } else if (bodySpec) {
+          controls.minDistance = Math.max(0.6, bodySpec.sceneRadius * 1.55);
+        } else {
+          controls.minDistance = 0.45;
+        }
+        controls.zoomSpeed =
+          solarCamDistSun <= 220
+            ? 1.0
+            : 1.0 +
+              THREE.MathUtils.smoothstep(
+                solarCamDistSun,
+                220,
+                SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD
+              ) *
+                0.65;
+      } else if (isNeighborhood) {
+        controls.minDistance = 0.05;
+        controls.maxDistance = 2600;
+        if (propsRef.current.selectedLocalBodyId) {
+          controls.zoomSpeed = 1.0;
+        } else if (
+          propsRef.current.selectedStellarId &&
+          propsRef.current.selectedStellarId !== 'sol' &&
+          getNeighborhoodStage()?.byId[propsRef.current.selectedStellarId]
+        ) {
+          const selAsm = getNeighborhoodStage()!.byId[propsRef.current.selectedStellarId];
+          selAsm.root.getWorldPosition(nbWorldMemberScratch);
+          const distCluster = camera.position.distanceTo(nbWorldMemberScratch);
+          controls.zoomSpeed =
+            1.05 + THREE.MathUtils.smoothstep(distCluster, 0.4, CLUSTER_ESCAPE_RADIUS_LY) * 0.45;
+        } else if (camDistOrigin < 6.0) {
+          controls.zoomSpeed = 1.45;
+        } else if (camDistOrigin < 35) {
+          controls.zoomSpeed = 1.45 + THREE.MathUtils.smoothstep(camDistOrigin, 6.0, 35) * 0.30;
+        } else {
+          controls.zoomSpeed = 1.75 + THREE.MathUtils.smoothstep(camDistOrigin, 35, 450) * 0.60;
+        }
+      } else {
+        controls.minDistance = 0.45;
+        controls.maxDistance = 4200;
+        controls.zoomSpeed = 1.0;
+      }
+    }
+    const focusDist =
+      curCamMode === 'orbit'
+        ? camera.position.distanceTo(controls.target)
+        : Math.max(1.0, isNeighborhood ? camDistOrigin : solarCamDistSun);
+    let nearestSolidDist = Number.POSITIVE_INFINITY;
+    if (curViewMode === 'solar') {
+      nearestSolidDist = Math.max(0.05, solarCamDistSun - CELESTIAL_BODIES.sun.sceneRadius * 1.5);
+      for (const id of PLANET_ORDER) {
+        const pl = planets[id];
+        if (!pl?.root) continue;
+        pl.root.getWorldPosition(scratch.vec);
+        const r = CELESTIAL_BODIES[id]?.sceneRadius ?? 1.0;
+        const pad = id === 'saturn' ? r * 2.6 : r * 1.4;
+        const d = camera.position.distanceTo(scratch.vec) - pad;
+        if (d < nearestSolidDist) nearestSolidDist = d;
+      }
+      if (spacecraft.voyager1?.root) {
+        spacecraft.voyager1.root.getWorldPosition(scratch.vec);
+        const dv = camera.position.distanceTo(scratch.vec) - 3.5;
+        if (dv < nearestSolidDist) nearestSolidDist = dv;
+      }
+      nearestSolidDist = Math.max(0.05, nearestSolidDist);
+    } else if (isNeighborhood) {
+      nearestSolidDist = Math.min(camDistOrigin, focusDist);
+      const activeNb = getNeighborhoodStage();
+      if (activeNb) {
+        const sizeMult = Math.max(0.5, nbControls.starSize);
+        for (let i = 0; i < activeNb.assemblies.length; i++) {
+          const asm = activeNb.assemblies[i];
+          if (!asm.root.visible) continue;
+          asm.root.getWorldPosition(scratch.vec);
+          const pad = Math.max(0.08, asm.baseVisualRadius * sizeMult * 2.4);
+          const d = camera.position.distanceTo(scratch.vec) - pad;
+          if (d < nearestSolidDist) nearestSolidDist = d;
+        }
+      }
+      nearestSolidDist = Math.max(0.03, nearestSolidDist);
+    } else {
+      nearestSolidDist = Math.max(0.1, focusDist);
+    }
+    const nextFrustum = computeDynamicCameraFrustum({
+      viewMode: curViewMode,
+      isWarping,
+      showNbInSolar,
+      camDistOrigin,
+      solarCamDistSun,
+      focusDist,
+      nearestSolidDist,
+      hasCloseSelection: curViewMode === 'solar' && curSelected !== null && curSelected !== 'sun',
+    });
+    if (shouldUpdateCameraFrustum(lastCamNear, lastCamFar, nextFrustum, 0.08)) {
+      lastCamNear = nextFrustum.near;
+      lastCamFar = nextFrustum.far;
+      camera.near = nextFrustum.near;
+      camera.far = nextFrustum.far;
+      camera.updateProjectionMatrix();
+    }
+
+    // Lazy stage initialization only when deep-space / neighborhood / galactic stages become active
+    const needsNeighborhoodStage =
+      isNeighborhood ||
+      showNbInSolar ||
+      (isWarping && (warpState.fromStage === 'neighborhood' || warpState.toStage === 'neighborhood'));
+    const nbStage = needsNeighborhoodStage ? ensureNeighborhoodStage() : getNeighborhoodStage();
+
+    const needsMilkyWayStage = isGalaxy || isDeepSpace || (isWarping && !isNeighborhood && warpState.toStage !== 'neighborhood');
+    const mwStage = needsMilkyWayStage ? ensureMilkyWayStage() : getMilkyWayStage();
+
+    const needsTon618Stage =
+      isTon618 ||
+      (isWarping && (warpState.fromStage === 'ton618' || warpState.toStage === 'ton618')) ||
+      (isGalaxy && camDistOrigin > 185);
+    const t6Stage = needsTon618Stage ? ensureTon618Stage() : getTon618Stage();
+
+    const warpOutSolar =
+      isWarping && warpState.fromStage === 'solar' && warpState.progress < 0.45;
+    const warpInSolar =
+      isWarping && warpState.toStage === 'solar' && warpState.progress > 0.55;
+    const showSolarInWarp = warpOutSolar || warpInSolar;
+    solarGroup.visible =
+      (!isNeighborhood && !isGalaxy && !isDeepSpace && !isWarping) || showSolarInWarp;
+    if (warpOutSolar) {
+      const shrinkT = Math.min(1, warpState.progress / 0.42);
+      const s = THREE.MathUtils.lerp(1.0, 0.03, shrinkT * shrinkT * (3 - 2 * shrinkT));
+      solarGroup.scale.setScalar(s);
+    } else if (warpInSolar) {
+      const growT = Math.max(0, Math.min(1, (warpState.progress - 0.58) / 0.42));
+      const s = THREE.MathUtils.lerp(0.03, 1.0, growT * growT * (3 - 2 * growT));
+      solarGroup.scale.setScalar(s);
+    } else {
+      solarGroup.scale.setScalar(1);
+    }
+    helicalGroup.visible = solarGroup.visible && curHelical;
+    if (!solarGroup.visible || curViewMode !== 'solar' || isWarping) {
+      solarSkyBridge.root.visible = false;
+    }
+
+    if (nbStage) {
+      if (isNeighborhood) {
+        nbStage.setLightsEnabled(true);
+        nbStage.root.visible = true;
+        nbStage.root.scale.setScalar(1);
+        nbStage.root.position.set(0, 0, 0);
+      } else if (showNbInSolar) {
+        nbStage.setLightsEnabled(false);
+        nbStage.root.visible = true;
+        nbStage.root.scale.setScalar(SOLAR_TO_NB_SCALE);
+        nbStage.root.position.copy(solarGroup.position);
+      } else if (
+        isWarping &&
+        ((warpState.fromStage === 'neighborhood' && warpState.progress < 0.75) ||
+          (warpState.toStage === 'neighborhood' && warpState.progress > 0.25))
+      ) {
+        nbStage.setLightsEnabled(true);
+        nbStage.root.visible = true;
+        nbStage.root.scale.setScalar(1);
+        nbStage.root.position.set(0, 0, 0);
+      } else {
+        nbStage.setLightsEnabled(false);
+        nbStage.root.visible = false;
+      }
+    }
+
+    // (Seamless Solar <-> Neighborhood handoff now executes atomically before frustum calculation above)
+
+    // Preserve deep-space starfield & cosmic nebula dome across all views including Stellar Neighborhood
+    starfield.points.visible = true;
+    nebulaDome.mesh.visible = true;
+
+    if (mwStage) {
+      mwStage.milkyWay.root.visible =
+        (isGalaxy || isDeepSpace || (isWarping && !isNeighborhood && warpState.toStage !== 'neighborhood' && warpState.fromStage !== 'neighborhood')) &&
+        !showSolarInWarp;
+      for (const eId of EXOTIC_ORDER) {
+        const ex = mwStage.exoticAssemblies[eId];
+        ex.heroRoot.visible =
+          curViewMode === eId ||
+          (isWarping && (warpState.fromStage === eId || warpState.toStage === eId)) ||
+          (isGalaxy && camDistOrigin > 235);
+        ex.transitBridge.visible =
+          curViewMode === eId ||
+          (isWarping && (warpState.fromStage === eId || warpState.toStage === eId)) ||
+          (isGalaxy && camDistOrigin > 185);
+      }
+    }
+
+    if (t6Stage) {
+      t6Stage.ton618.root.visible =
+        isTon618 ||
+        (isWarping && (warpState.fromStage === 'ton618' || warpState.toStage === 'ton618')) ||
+        (isGalaxy && camDistOrigin > 235);
+      t6Stage.ton618.intergalacticBridge.visible =
+        isTon618 ||
+        (isWarping && (warpState.fromStage === 'ton618' || warpState.toStage === 'ton618')) ||
+        (isGalaxy && camDistOrigin > 185);
+    }
+
+    const fogObj = scene.fog as THREE.FogExp2 | null;
+    if (fogObj) {
+      if (isNeighborhood) {
+        fogObj.density = 0.000003;
+      } else if (isDeepSpace || isGalaxy || isWarping) {
+        fogObj.density = 0.000012;
+      } else if (showNbInSolar) {
+        const fogFade = THREE.MathUtils.smoothstep(solarCamDistSun, 260, 680);
+        fogObj.density = THREE.MathUtils.lerp(0.00018, 0.0000008, fogFade);
+      } else {
+        fogObj.density = 0.00018;
+      }
+    }
+
+    constellationsOpacity = THREE.MathUtils.damp(
+      constellationsOpacity,
+      isGalaxy && !isWarping && constellVis ? 1.0 : 0.0,
+      9,
+      rawDt
+    );
+    if (mwStage) {
+      mwStage.constellations.updateConstellations(
+        constellationsOpacity,
+        ambientTime,
+        themeIntensity,
+        renderer.getPixelRatio()
+      );
+    }
+
+    if (curHelical !== prevHelical) {
+      prevHelical = curHelical;
+      if (!curHelical) {
+        helicalShiftBack.copy(solarGroup.position);
+        solarGroup.position.set(0, 0, 0);
+        controls.target.sub(helicalShiftBack);
+        camera.position.sub(helicalShiftBack);
+        helicalInitialized = false;
+      } else {
+        helicalInitialized = false;
+        pushHelicalSample();
+      }
+    }
+
+    if (syncLiveRequestedRef.current !== lastSyncHandled) {
+      lastSyncHandled = syncLiveRequestedRef.current;
+      simJd = dateToJulianDate(new Date());
+    }
+
+    const dtSim = playing && !prefersReducedMotion ? rawDt : 0;
+    if (dtSim > 0) {
+      simJd += speedDays * dtSim;
+      elapsedVisual += dtSim;
+    }
+
+    if (trackedId && trackedId === curSelected) {
+      getBodyWorldPos(trackedId, scratch.prevFocus);
+    }
+    if (
+      isNeighborhood &&
+      nbStage &&
+      propsRef.current.selectedStellarId &&
+      propsRef.current.selectedLocalBodyId &&
+      trackedLocalBodyKey === `${propsRef.current.selectedStellarId}:${propsRef.current.selectedLocalBodyId}`
+    ) {
+      nbStage.getLocalMemberWorldPos(
+        propsRef.current.selectedStellarId,
+        propsRef.current.selectedLocalBodyId,
+        nbWorldPrevMemberScratch
+      );
+    }
+
+    let curGalState: GalacticState;
+    if (isNeighborhood && nbStage) {
+      curGalState = computeSolarGalacticPosition(galacticPhaseRad);
+      const eqCam = eclipticToIcrsVec3(camera.position.x, camera.position.y, camera.position.z);
+      nbLocalCamScratch.set(eqCam.x, eqCam.y, eqCam.z);
+      nbStage.update(
+        dtSim,
+        rawDt,
+        ambientTime,
+        nbLocalCamScratch,
+        nbControls,
+        propsRef.current.selectedStellarId,
+        hoveredStellarId,
+        1.0,
+        hoveredCloudId,
+        propsRef.current.selectedLocalBodyId,
+        hoveredLocalBodyId
+      );
+      // Keep background starfield centered on camera at large distances (prevent dome edge clip & parallax shimmer)
+      scratch.starAnchorPos.copy(camera.position);
+      nebulaDome.mesh.position.copy(camera.position);
+    } else if ((isGalaxy || isDeepSpace || isWarping) && mwStage) {
+      if (nbStage && nbStage.root.visible) {
+        nbStage.update(
+          dtSim,
+          rawDt,
+          ambientTime,
+          camera.position,
+          nbControls,
+          propsRef.current.selectedStellarId,
+          hoveredStellarId
+        );
+      }
+      if (dtSim > 0) {
+        const galRate = 0.045 + Math.min(0.38, Math.log10(Math.max(1, speedDays * 24 + 1)) * 0.065);
+        galacticPhaseRad += galRate * dtSim;
+        galacticTimeMyr += (galRate * dtSim * 225) / (Math.PI * 2);
+      }
+      mwStage.milkyWay.apexArrow.visible = vectorsVis;
+      mwStage.milkyWay.updateGalacticMotion(galacticPhaseRad, elapsedVisual);
+      curGalState = computeSolarGalacticPosition(galacticPhaseRad);
+
+      for (const eId of EXOTIC_ORDER) {
+        latestExoticStates[eId] = mwStage.exoticAssemblies[eId].update(
+          simJd,
+          galacticTimeMyr,
+          dtSim,
+          speedDays,
+          ambientTime,
+          themeIntensity,
+          renderer.getPixelRatio(),
+          camera.position,
+          orbitsVis,
+          vectorsVis,
+          hoveredId === eId,
+          curSelected === eId,
+          curViewMode === eId ||
+            (isWarping && (warpState.fromStage === eId || warpState.toStage === eId)),
+          rawDt
+        );
+      }
+
+      if (t6Stage && t6Stage.ton618.root.visible) {
+        const warpBoost =
+          isWarping && (warpState.fromStage === 'ton618' || warpState.toStage === 'ton618')
+            ? Math.sin(Math.PI * warpState.progress)
+            : 0;
+        t6Stage.ton618.updateTon618(
+          dtSim,
+          ambientTime,
+          themeIntensity,
+          renderer.getPixelRatio(),
+          camera.position,
+          warpBoost
+        );
+      }
+
+      if (isWarping) {
+        scratch.starAnchorPos.copy(camera.position);
+        nebulaDome.mesh.position.copy(camera.position);
+      } else if (isTon618) {
+        scratch.starAnchorPos.copy(TON618_WORLD_POS);
+        nebulaDome.mesh.position.copy(TON618_WORLD_POS);
+      } else if (isExoticHero) {
+        const heroPos = getExoticHeroStageSpec(curViewMode).stagePos;
+        scratch.starAnchorPos.copy(heroPos);
+        nebulaDome.mesh.position.copy(heroPos);
+      } else {
+        scratch.starAnchorPos.copy(MILKY_WAY_TARGET);
+        nebulaDome.mesh.position.copy(camera.position).multiplyScalar(0.15);
+      }
+    } else {
+      curGalState = computeSolarGalacticPosition(galacticPhaseRad);
+
+      if (curHelical && dtSim > 0) {
+        const apexStep = 6.5 * dtSim;
+        scratch.delta.copy(HELICAL_APEX_DIR).multiplyScalar(apexStep);
+        solarGroup.position.add(scratch.delta);
+        scratch.starAnchorPos.copy(solarGroup.position);
+        nebulaDome.mesh.position.copy(camera.position);
+        if (curCamMode === 'orbit' && !curSelected) {
+          controls.target.add(scratch.delta);
+          camera.position.add(scratch.delta);
+        }
+        helicalSampleAccum += rawDt;
+        if (helicalSampleAccum >= 0.045) {
+          helicalSampleAccum = 0;
+          pushHelicalSample();
+        }
+      } else {
+        scratch.starAnchorPos.copy(solarGroup.position);
+        nebulaDome.mesh.position.copy(camera.position);
+      }
+
+      const solarCrossfadeT = THREE.MathUtils.smoothstep(
+        solarCamDistSun,
+        SOLAR_BRIDGE_FADE_START,
+        SOLAR_BRIDGE_FADE_END
+      );
+      const solarDetailAlpha = isWarping ? 1.0 : 1.0 - solarCrossfadeT;
+      // Dissolve outer flare shells gracefully before Sol crossfade, then crossfade Sun (renderOrder=2) over Sol (renderOrder=1)
+      const sunHaloFade = isWarping
+        ? 1.0
+        : 1.0 - THREE.MathUtils.smoothstep(solarCamDistSun, 420, 620);
+      const solarSunAlpha = isWarping
+        ? 1.0
+        : 1.0 - THREE.MathUtils.smoothstep(solarCamDistSun, 580, 690);
+
+      // Solar photosphere, corona pulse, prominence motion & randomized flare ribbons (crossfade out toward Sol star orb)
+      sun.root.visible = solarSunAlpha > 0.008 || sunHaloFade > 0.008;
+      sun.photosphereMaterial.depthWrite = solarSunAlpha >= 0.99;
+      sun.photosphereMaterial.uniforms.uTime.value = elapsedVisual;
+      sun.photosphereMaterial.uniforms.uAlpha.value = solarSunAlpha;
+      sun.chromoMaterial.uniforms.uIntensity.value = 0.92 * sunHaloFade;
+      sun.coronaMaterial.uniforms.uTime.value = elapsedVisual;
+      sun.coronaMaterial.uniforms.uIntensity.value =
+        (0.48 + Math.sin(elapsedVisual * 1.4) * 0.07) * sunHaloFade;
+      sun.prominenceMaterial.uniforms.uTime.value = elapsedVisual;
+      sun.prominenceMaterial.uniforms.uAlpha.value = sunHaloFade;
+      sun.prominenceGroup.rotation.y = elapsedVisual * 0.045;
+      solarFlaresOpacity = THREE.MathUtils.damp(
+        solarFlaresOpacity,
+        flaresVis ? 1.0 : 0.0,
+        9,
+        rawDt
+      );
+      solarFlares.updateSolarFlares(
+        dtSim > 0 ? rawDt : 0,
+        solarFlaresOpacity * sunHaloFade,
+        themeIntensity,
+        renderer.getPixelRatio()
+      );
+      const sunReticleMat = sun.selectionRing.material as THREE.LineBasicMaterial;
+      sunReticleMat.opacity =
+        THREE.MathUtils.damp(
+          sunReticleMat.opacity,
+          curSelected === 'sun' || hoveredId === 'sun' ? 0.85 : 0.0,
+          10,
+          rawDt
+        ) * sunHaloFade;
+
+      // Solar wind particles (GPU-animated shader)
+      solarWind.points.visible = orbitsVis && solarDetailAlpha > 0.02;
+      solarWind.setOpacity(0.45 * solarDetailAlpha);
+      if (solarWind.points.visible) {
+        solarWind.updateSolarWind(dtSim, renderer.getPixelRatio());
+      }
+
+      // Belts & Ecliptic
+      eclipticGrid.visible = orbitsVis && solarDetailAlpha > 0.02;
+      for (let i = 0; i < eclipticGrid.children.length; i++) {
+        const lineObj = eclipticGrid.children[i] as THREE.Line;
+        const lineMat = lineObj.material as THREE.LineBasicMaterial;
+        lineMat.opacity = (i < eclipticGrid.children.length - 1 ? 0.05 : 0.06) * solarDetailAlpha;
+      }
+      asteroidBelt.visible = beltsVis && solarDetailAlpha > 0.14;
+      kuiperBelt.visible = beltsVis && solarDetailAlpha > 0.14;
+      if (dtSim > 0 && beltsVis && solarDetailAlpha > 0.14) {
+        const beltDrift = Math.min(0.4, speedDays * dtSim * 0.0008);
+        for (let i = 0; i < asteroidBelt.children.length; i++) {
+          asteroidBelt.children[i].rotation.y -= beltDrift * (1.18 - i * 0.14);
+        }
+        for (let i = 0; i < kuiperBelt.children.length; i++) {
+          kuiperBelt.children[i].rotation.y -= beltDrift * (0.16 - i * 0.025);
+        }
+      }
+
+      // Planets, Moons, Tactical Gimbal Reticles, Barycenter Wobble & N-Body Physics Vectors
+      massInputs.length = 0;
+      for (const id of PLANET_ORDER) {
+        const p = planets[id];
+        const st = computePlanetState(id, simJd);
+        if (
+          !p?.root ||
+          !st ||
+          !Number.isFinite(st.sceneX) ||
+          !Number.isFinite(st.sceneY) ||
+          !Number.isFinite(st.sceneZ)
+        ) {
+          continue;
+        }
+        latestStates[id] = st;
+        p.root.position.set(st.sceneX, st.sceneY, st.sceneZ);
+        massInputs.push({
+          x: st.sceneX,
+          z: st.sceneZ,
+          massWeight: PLANET_MASS_WEIGHTS[id] ?? 1,
+        });
+      }
+
+      // Smoothly converge Solar System Barycenter wobble to (0,0,0) before Sun->Sol crossfade
+      latestBarycenter = computeSolarBarycenterOffset(latestStates);
+      const baryMag = Math.hypot(
+        latestBarycenter.sceneX,
+        latestBarycenter.sceneY,
+        latestBarycenter.sceneZ
+      );
+      const baryFade = 1.0 - THREE.MathUtils.smoothstep(solarCamDistSun, 260, 440);
+      const baryScale =
+        Number.isFinite(baryMag) && baryMag > 1e-6
+          ? Math.min(1.0, 1.35 / baryMag) * baryFade
+          : 0;
+      sun.root.position.set(
+        -latestBarycenter.sceneX * baryScale,
+        -latestBarycenter.sceneY * baryScale,
+        -latestBarycenter.sceneZ * baryScale
+      );
+      solarLight.position.copy(sun.root.position);
+      scratch.vec2.copy(solarGroup.position).add(sun.root.position);
+
+      const planetFade = THREE.MathUtils.clamp(solarDetailAlpha * 1.4, 0, 1);
+      for (const id of PLANET_ORDER) {
+        const p = planets[id];
+        const data = CELESTIAL_BODIES[id];
+        const st = latestStates[id];
+        if (!p || !data || !st) continue;
+
+        p.root.visible = planetFade > 0.02;
+        p.root.scale.setScalar(Math.max(0.01, planetFade));
+        p.orbitLine.visible = orbitsVis && solarDetailAlpha > 0.02;
+
+        if (isSpectral) {
+          p.orbitMaterial.color.setHex(
+            id === 'earth' ? 0x34d399 : id === 'mars' ? 0xfb7185 : id === 'jupiter' ? 0xfbbf24 : 0x38bdf8
+          );
+        } else {
+          p.orbitMaterial.color.copy(p.baseOrbitColor);
+        }
+
+        const isSel = curSelected === id;
+        const isHov = hoveredId === id;
+        const baseOrbitOp = isVibrant ? 0.42 : 0.28;
+        p.orbitMaterial.opacity = THREE.MathUtils.damp(
+          p.orbitMaterial.opacity,
+          (isSel ? 0.92 : isHov ? 0.68 : baseOrbitOp) * solarDetailAlpha,
+          10,
+          rawDt
+        );
+
+        const reticleOp = (isSel ? 0.9 : isHov ? 0.58 : 0.0) * solarDetailAlpha;
+        const reticleMat = p.selectionRing.material as THREE.LineBasicMaterial;
+        const ticksMat = p.selectionTicks.material as THREE.LineBasicMaterial;
+        reticleMat.opacity = THREE.MathUtils.damp(reticleMat.opacity, reticleOp, 10, rawDt);
+        ticksMat.opacity = reticleMat.opacity * 0.85;
+        if (reticleMat.opacity > 0.02) {
+          p.selectionGroup.rotation.y += rawDt * 0.65;
+        }
+
+        const showPlanetVectors = vectorsVis && solarDetailAlpha > 0.15 && (isSel || !curSelected);
+        p.velocityArrow.visible = showPlanetVectors;
+        p.gravityArrow.visible = showPlanetVectors;
+        if (showPlanetVectors) {
+          const stAhead = computePlanetState(id, simJd + 0.04);
+          scratch.vel.set(
+            stAhead.sceneX - st.sceneX,
+            stAhead.sceneY - st.sceneY,
+            stAhead.sceneZ - st.sceneZ
+          );
+          if (scratch.vel.lengthSq() > 1e-8) {
+            scratch.vel.normalize();
+            p.velocityArrow.setDirection(scratch.vel);
+          }
+          scratch.grav
+            .set(
+              sun.root.position.x - st.sceneX,
+              sun.root.position.y - st.sceneY,
+              sun.root.position.z - st.sceneZ
+            )
+            .normalize();
+          p.gravityArrow.setDirection(scratch.grav);
+
+          const nBodyPhys = computeBodyAstrophysics(id, st, latestStates);
+          scratch.nBody.set(
+            nBodyPhys.perturbationDirSceneX,
+            nBodyPhys.perturbationDirSceneY,
+            nBodyPhys.perturbationDirSceneZ
+          );
+          if (scratch.nBody.lengthSq() > 1e-8) {
+            p.nBodyArrow.visible = true;
+            p.nBodyArrow.setDirection(scratch.nBody.normalize());
+          } else {
+            p.nBodyArrow.visible = false;
+          }
+        } else {
+          p.nBodyArrow.visible = false;
+        }
+
+        scratch.vec.copy(solarGroup.position).add(p.root.position);
+
+        if (p.atmosphereUniforms) {
+          p.atmosphereUniforms.uSunPos.value.copy(scratch.vec2);
+          p.atmosphereUniforms.uPlanetPos.value.copy(scratch.vec);
+          p.atmosphereUniforms.uTime.value = ambientTime;
+          p.atmosphereUniforms.uIntensity.value = themeIntensity;
+        }
+
+        if (p.planetShaderUniforms) {
+          p.planetShaderUniforms.uSunPos.value.copy(scratch.vec2);
+          p.planetShaderUniforms.uPlanetPos.value.copy(scratch.vec);
+          p.planetShaderUniforms.uTime.value = elapsedVisual;
+          p.planetShaderUniforms.uCloudRotY.value = p.cloudMesh
+            ? p.cloudMesh.rotation.y - p.surfaceMesh.rotation.y
+            : 0;
+        }
+
+        if (p.ringShadowUniforms) {
+          p.ringShadowUniforms.uSunPos.value.copy(scratch.vec2);
+          p.ringShadowUniforms.uPlanetPos.value.copy(scratch.vec);
+        }
+
+        if (dtSim > 0) {
+          const rotSign = data.rotationPeriodHours >= 0 ? 1 : -1;
+          const visualSpinSpeed =
+            Math.min(1.6, (24 / Math.max(8, Math.abs(data.rotationPeriodHours))) * 0.45) * rotSign;
+          p.surfaceMesh.rotation.y += visualSpinSpeed * dtSim;
+          if (p.cloudMesh) {
+            p.cloudMesh.rotation.y += visualSpinSpeed * 1.18 * dtSim;
+          }
+        }
+
+        for (const m of p.moons) {
+          if (dtSim > 0) {
+            const moonSpeed = (Math.PI * 2) / Math.max(0.8, Math.abs(m.orbitalPeriodDays));
+            const clampedMoonRate = Math.min(3.5, moonSpeed * Math.max(0.4, Math.min(speedDays, 12)));
+            const dir = m.orbitalPeriodDays >= 0 ? 1 : -1;
+            m.pivot.rotation.y += clampedMoonRate * dir * dtSim;
+          }
+          if (m.id === 'io') {
+            const ioMat = m.mesh.material as THREE.MeshStandardMaterial;
+            ioMat.emissiveIntensity = 0.14 + 0.08 * Math.sin(ambientTime * 1.9 + m.pivot.rotation.y);
+          }
+          const mMat = m.selectionRing.material as THREE.LineBasicMaterial;
+          mMat.opacity = THREE.MathUtils.damp(
+            mMat.opacity,
+            curSelected === m.id || hoveredId === m.id ? 0.92 : 0.0,
+            10,
+            rawDt
+          );
+        }
+      }
+
+      // Dynamic Spacetime Gravitational Well Mesh
+      gravityWell.root.visible = gravWellVis;
+      if (gravWellVis) {
+        gravityWell.updateGravityWell(massInputs, themeIntensity);
+      }
+
+      // Artificial Satellites & Probes
+      const issAngle = elapsedVisual * 0.95;
+      const issIncl = 0.52;
+      const issR = 1.18;
+      spacecraft.iss.root.position.set(
+        Math.cos(issAngle) * issR,
+        Math.sin(issAngle) * issR * Math.sin(issIncl),
+        Math.sin(issAngle) * issR * Math.cos(issIncl)
+      );
+      const issAheadAngle = issAngle + 0.08;
+      issLookScratch.set(
+        Math.cos(issAheadAngle) * issR,
+        Math.sin(issAheadAngle) * issR * Math.sin(issIncl),
+        Math.sin(issAheadAngle) * issR * Math.cos(issIncl)
+      );
+      planets.earth.root.localToWorld(issLookScratch);
+      spacecraft.iss.modelGroup.lookAt(issLookScratch);
+
+      // JWST in L2 Lissajous halo orbit perpendicular to the Sun-Earth axis with sunshield facing Sun
+      scratch.vec.copy(planets.earth.root.position).normalize();
+      scratch.right.crossVectors(scratch.vec, scratch.up);
+      if (scratch.right.lengthSq() < 1e-5) scratch.right.set(1, 0, 0);
+      else scratch.right.normalize();
+      spacecraft.jwst.root.position
+        .copy(planets.earth.root.position)
+        .addScaledVector(scratch.vec, 2.25)
+        .addScaledVector(scratch.right, Math.cos(elapsedVisual * 0.85) * 0.28)
+        .addScaledVector(scratch.up, Math.sin(elapsedVisual * 0.85) * 0.22);
+      spacecraft.jwst.modelGroup.lookAt(scratch.vec2);
+
+      // Juno in eccentric elliptical polar orbit around Jupiter (faster sweep at perijove)
+      const junoMeanPhase = elapsedVisual * 0.65;
+      const junoEcc = 0.35;
+      const junoE = junoMeanPhase + junoEcc * Math.sin(junoMeanPhase);
+      const junoA = 2.8;
+      const junoR = (junoA * (1 - junoEcc * junoEcc)) / (1 + junoEcc * Math.cos(junoE));
+      spacecraft.juno.root.position.set(Math.cos(junoE) * junoR, 0, Math.sin(junoE) * junoR);
+      planets.jupiter.root.getWorldPosition(junoFocusScratch);
+      spacecraft.juno.modelGroup.lookAt(junoFocusScratch);
+      spacecraft.juno.modelGroup.rotateZ(elapsedVisual * 0.45);
+
+      // Voyager 1 spin-stabilized roll & interstellar drift
+      spacecraft.voyager1.modelGroup.rotation.z = elapsedVisual * 0.14;
+      spacecraft.voyager1.root.position.y = 58 + Math.sin(elapsedVisual * 0.35) * 0.22;
+
+      for (const sId of SPACECRAFT_ORDER) {
+        const craft = spacecraft[sId];
+        craft.root.visible = solarDetailAlpha > 0.12;
+        if (craft.orbitRing) craft.orbitRing.visible = orbitsVis && solarDetailAlpha > 0.04;
+        const sMat = craft.selectionRing.material as THREE.LineBasicMaterial;
+        sMat.opacity =
+          THREE.MathUtils.damp(
+            sMat.opacity,
+            curSelected === sId || hoveredId === sId ? 0.92 : 0.0,
+            10,
+            rawDt
+          ) * solarDetailAlpha;
+      }
+      voyagerRayLine.visible = orbitsVis && solarDetailAlpha > 0.03;
+      (voyagerRayLine.material as THREE.LineDashedMaterial).opacity = 0.48 * solarDetailAlpha;
+
+      // Procedural Comet Borealis (smooth fade instead of hard >0.08 cutoff)
+      const cometSt = computeCometState('comet', simJd);
+      const cometAhead = computeCometState('comet', simJd + 0.05);
+      latestStates.comet = cometSt;
+      const cometFade = THREE.MathUtils.clamp(solarDetailAlpha * 1.25, 0, 1);
+      const cometVisible = cometFade > 0.01;
+      comet.root.visible = cometVisible;
+      comet.tailPoints.visible = cometVisible;
+      comet.tailPlumeGroup.visible = cometVisible;
+      comet.root.scale.setScalar(Math.max(0.01, cometFade));
+      comet.tailPlumeGroup.scale.setScalar(Math.max(0.01, cometFade));
+      comet.updateComet(
+        cometSt,
+        cometAhead,
+        dtSim,
+        ambientTime,
+        themeIntensity * cometFade,
+        renderer.getPixelRatio(),
+        orbitsVis && solarDetailAlpha > 0.02,
+        curSelected === 'comet' || hoveredId === 'comet',
+        rawDt
+      );
+      comet.orbitMaterial.opacity = Math.min(
+        comet.orbitMaterial.opacity,
+        (curSelected === 'comet' || hoveredId === 'comet' ? 0.88 : 0.42) * solarDetailAlpha
+      );
+
+      if (solarGroup.visible && curViewMode === 'solar' && !isWarping) {
+        const camDistToSun = handoffDirScratch
+          .subVectors(camera.position, solarGroup.position)
+          .length();
+        const bridgeVis = solarSkyBridge.update(camDistToSun, rawDt, ambientTime);
+        if (showNbInSolar && nbStage) {
+          const eqCam = eclipticToIcrsVec3(
+            (camera.position.x - solarGroup.position.x) / SOLAR_TO_NB_SCALE,
+            (camera.position.y - solarGroup.position.y) / SOLAR_TO_NB_SCALE,
+            (camera.position.z - solarGroup.position.z) / SOLAR_TO_NB_SCALE
+          );
+          nbLocalCamScratch.set(eqCam.x, eqCam.y, eqCam.z);
+          nbStage.update(
+            dtSim,
+            rawDt,
+            ambientTime,
+            nbLocalCamScratch,
+            nbControls,
+            null,
+            hoveredBridgeId,
+            Math.max(
+              bridgeVis,
+              THREE.MathUtils.smoothstep(camDistToSun, 295, SOLAR_BRIDGE_FADE_END)
+            ),
+            hoveredCloudId,
+            null,
+            null,
+            camDistToSun
+          );
+        }
+      }
+    }
+
+    // =======================================================================
+    // 3D SPACETIME METRIC MATRIX VIEWER UPDATE (All Stages + Live Probe)
+    // =======================================================================
+    spacetimeMatrix.root.visible = matrixVis && !isWarping && !isNeighborhood;
+    if (spacetimeMatrix.root.visible) {
+      matrixWellsActive.length = 0;
+      let matrixScale = 92;
+      let probeMassSolar = 1.0;
+      let probeKmPerUnit = 149_597_870.7 / 12;
+      let probeFloorKm = 696_340;
+      let anchorLabel = 'Solar System';
+
+      if (isTon618) {
+        matrixCenterScratch.copy(TON618_WORLD_POS);
+        matrixScale = 115;
+        probeMassSolar = 66_000_000_000;
+        probeKmPerUnit = 390_000_000_000 / 4.2;
+        probeFloorKm = 195_000_000_000;
+        anchorLabel = 'TON 618 (66B M☉)';
+        const w0 = matrixWellsPool[0];
+        w0.x = TON618_WORLD_POS.x;
+        w0.y = TON618_WORLD_POS.y;
+        w0.z = TON618_WORLD_POS.z;
+        w0.massWeight = 34;
+        w0.softening = 14;
+        matrixWellsActive.push(w0);
+      } else if (isExoticHero) {
+        const exSpec = EXOTIC_BODIES_BY_ID[curViewMode];
+        const heroSpec = getExoticHeroStageSpec(curViewMode);
+        matrixCenterScratch.copy(heroSpec.stagePos);
+        matrixScale = 56;
+        probeMassSolar = exSpec.massSolar;
+        probeFloorKm = exSpec.physicalRadiusKm;
+        probeKmPerUnit =
+          curViewMode === 'stephenson-218'
+            ? exSpec.physicalRadiusKm / 8.4
+            : exSpec.physicalRadiusKm * 1.45;
+        anchorLabel = exSpec.name;
+
+        const wPrim = matrixWellsPool[0];
+        wPrim.x = heroSpec.stagePos.x;
+        wPrim.y = heroSpec.stagePos.y;
+        wPrim.z = heroSpec.stagePos.z;
+        wPrim.massWeight = curViewMode === 'stephenson-218' ? 28 : 30;
+        wPrim.softening = curViewMode === 'stephenson-218' ? 8.5 : 5.2;
+        matrixWellsActive.push(wPrim);
+
+        if (mwStage) {
+          const compPos = mwStage.exoticAssemblies[curViewMode].companionGroup.position;
+          const wComp = matrixWellsPool[1];
+          wComp.x = heroSpec.stagePos.x + compPos.x;
+          wComp.y = heroSpec.stagePos.y + compPos.y;
+          wComp.z = heroSpec.stagePos.z + compPos.z;
+          wComp.massWeight = curViewMode === 'stephenson-218' ? 5.5 : 9.8;
+          wComp.softening = 3.2;
+          matrixWellsActive.push(wComp);
+        }
+      } else if (isGalaxy) {
+        matrixCenterScratch.copy(MILKY_WAY_TARGET);
+        matrixScale = Math.max(125, Math.min(390, camDistOrigin * 0.62));
+        probeMassSolar = 4_300_000;
+        probeKmPerUnit = 500 * 9.461e12;
+        probeFloorKm = 12_700_000;
+        anchorLabel = 'Sagittarius A* / Milky Way';
+
+        const wSgr = matrixWellsPool[0];
+        wSgr.x = 0;
+        wSgr.y = 0;
+        wSgr.z = 0;
+        wSgr.massWeight = 32;
+        wSgr.softening = 10;
+        matrixWellsActive.push(wSgr);
+
+        if (mwStage) {
+          const wSol = matrixWellsPool[1];
+          wSol.x = mwStage.milkyWay.solarSystemMarker.position.x;
+          wSol.y = mwStage.milkyWay.solarSystemMarker.position.y;
+          wSol.z = mwStage.milkyWay.solarSystemMarker.position.z;
+          wSol.massWeight = 4.2;
+          wSol.softening = 5.5;
+          matrixWellsActive.push(wSol);
+
+          EXOTIC_ORDER.forEach((eId, idx) => {
+            const exPos = mwStage.exoticAssemblies[eId].root.position;
+            const w = matrixWellsPool[2 + idx];
+            w.x = exPos.x;
+            w.y = exPos.y;
+            w.z = exPos.z;
+            w.massWeight = eId === 'stephenson-218' ? 11.5 : eId === 'neutron-star' ? 8.5 : 6.8;
+            w.softening = 5.5;
+            matrixWellsActive.push(w);
+          });
+        }
+      } else {
+        matrixCenterScratch.copy(solarGroup.position);
+        matrixScale = 92;
+        probeMassSolar = 1.0;
+        probeKmPerUnit = 149_597_870.7 / 12;
+        probeFloorKm = 696_340;
+        anchorLabel = 'Solar System (Sun)';
+
+        const wSun = matrixWellsPool[0];
+        wSun.x = solarGroup.position.x;
+        wSun.y = solarGroup.position.y;
+        wSun.z = solarGroup.position.z;
+        wSun.massWeight = 22;
+        wSun.softening = 7.5;
+        matrixWellsActive.push(wSun);
+
+        PLANET_ORDER.forEach((pId, idx) => {
+          const pPos = planets[pId].root.position;
+          const w = matrixWellsPool[1 + idx];
+          w.x = solarGroup.position.x + pPos.x;
+          w.y = solarGroup.position.y + pPos.y;
+          w.z = solarGroup.position.z + pPos.z;
+          w.massWeight = PLANET_MASS_WEIGHTS[pId] * 1.45;
+          w.softening = 3.6;
+          matrixWellsActive.push(w);
+        });
+      }
+
+      let hasCursorHit = false;
+      if (inputController.isPointerInsideCanvas() && !inputController.getIsLookDragging()) {
+        inputController.raycaster.setFromCamera(scratch.rayMouse, camera);
+        scratch.matrixProbePlane.set(scratch.up, -matrixCenterScratch.y);
+        if (inputController.raycaster.ray.intersectPlane(scratch.matrixProbePlane, scratch.matrixProbe)) {
+          const dFromCenter = scratch.matrixProbe.distanceTo(matrixCenterScratch);
+          if (dFromCenter <= matrixScale * 1.45) {
+            hasCursorHit = true;
+          }
+        }
+      }
+
+      spacetimeMatrix.update(
+        matrixWellsActive,
+        matrixWarp,
+        matrixScale,
+        ambientTime,
+        themeIntensity,
+        matrixCenterScratch,
+        curMatrixMode,
+        hasCursorHit ? scratch.matrixProbe : null
+      );
+
+      const distUnits = hasCursorHit
+        ? Math.max(0.25, scratch.matrixProbe.distanceTo(matrixCenterScratch))
+        : isTon618
+          ? 8.4
+          : isExoticHero
+            ? curViewMode === 'stephenson-218'
+              ? 10.5
+              : 3.4
+            : isGalaxy
+              ? 53.34
+              : 12.0;
+
+      const physDistKm = distUnits * probeKmPerUnit;
+      const metric = computeSpacetimeMetricTelemetry(probeMassSolar, physDistKm, probeFloorKm);
+      const physLabel = isGalaxy
+        ? `${Math.round(distUnits * 500).toLocaleString('en-US')} ly`
+        : isTon618
+          ? `${Math.round((distUnits / 4.2) * 2600).toLocaleString('en-US')} AU`
+          : curViewMode === 'neutron-star' || curViewMode === 'pulsar'
+            ? `${physDistKm.toFixed(1)} km`
+            : `${(physDistKm / 149_597_870.7).toFixed(2)} AU`;
+
+      latestMatrixProbe = {
+        active: true,
+        isCursorHover: hasCursorHit,
+        distanceUnits: distUnits,
+        physicalDistanceLabel: physLabel,
+        curvaturePct: metric.curvaturePct,
+        escapeVelKmS: metric.escapeVelocityKmS,
+        escapeFractionC: metric.escapeFractionC,
+        timeDilationFactor: metric.timeDilationFactor,
+        anchorLabel,
+      };
+    } else {
+      latestMatrixProbe = null;
+    }
+
+    // =======================================================================
+    // CAMERA CONTROLS: SEAMLESS FREE-FLY 6-DOF + ORBIT HANDOFF
+    // =======================================================================
+    if (curCamMode !== prevCamMode) {
+      prevCamMode = curCamMode;
+      inputController.freeVelocity.set(0, 0, 0);
+      if (curCamMode === 'free') {
+        controls.enabled = false;
+        inputController.syncLookAnglesFromCamera();
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+      } else {
+        inputController.setIsLookDragging(false);
+        if (curSelected) {
+          getBodyWorldPos(curSelected, controls.target);
+        } else {
+          camera.getWorldDirection(scratch.forward);
+          const focusDist = isNeighborhood
+            ? Math.max(0.4, Math.min(25, camera.position.length() * 0.45))
+            : Math.max(8, Math.min(180, camera.position.length() * 0.45));
+          controls.target.copy(camera.position).addScaledVector(scratch.forward, focusDist);
+        }
+        controls.enabled = true;
+        controls.update();
+      }
+    }
+
+    if (warpState.active && transitionRef.current.active && transitionRef.current.customPos) {
+      warpState.active = false;
+      warpStreaksAssembly.warpStreaks.visible = false;
+      propsRef.current.onWarpProgress?.({
+        active: false,
+        progress: 1,
+        fromStage: warpState.fromStage,
+        toStage: warpState.toStage,
+      });
+    }
+
+    controls.enabled =
+      curCamMode === 'orbit' &&
+      !warpState.active &&
+      !(seamlessHandoffRef.current.active && seamlessHandoffRef.current.preserveView);
+
+    if (warpState.active) {
+      warpState.progress = Math.min(1, warpState.progress + rawDt / warpState.duration);
+      const u = warpState.progress;
+      const s = u * u * (3 - 2 * u);
+      const omt = 1 - s;
+
+      resolveStageAnchorAndCam(warpState.toStage, scratch.warpEndTarget, scratch.warpEndCam);
+
+      const p0 = warpState.startPos;
+      const ctrl1 = warpState.ctrl1;
+      const ctrl2 = warpState.ctrl2;
+      const p3 = scratch.warpEndCam;
+
+      scratch.camPos
+        .copy(p0)
+        .multiplyScalar(omt * omt * omt)
+        .addScaledVector(ctrl1, 3 * omt * omt * s)
+        .addScaledVector(ctrl2, 3 * omt * s * s)
+        .addScaledVector(p3, s * s * s);
+
+      const tRaw = Math.max(0, Math.min(1, (u - 0.18) / 0.56));
+      const tLook = tRaw * tRaw * (3 - 2 * tRaw);
+      scratch.target.copy(warpState.startTarget).lerp(scratch.warpEndTarget, tLook);
+
+      camera.position.copy(scratch.camPos);
+      camera.lookAt(scratch.target);
+      controls.target.copy(scratch.target);
+      inputController.syncLookAnglesFromCamera();
+
+      camera.getWorldDirection(scratch.forward);
+      const warpStrength = Math.pow(Math.sin(Math.PI * u), 1.35);
+      warpStreaksAssembly.updateWarpStreaks(
+        camera.position,
+        scratch.forward,
+        warpStrength,
+        ambientTime,
+        renderer.getPixelRatio()
+      );
+
+      if (now - lastWarpEmit >= 80 || u >= 1) {
+        lastWarpEmit = now;
+        propsRef.current.onWarpProgress?.({
+          active: u < 1,
+          progress: u,
+          fromStage: warpState.fromStage,
+          toStage: warpState.toStage,
+        });
+      }
+
+      if (u >= 1) {
+        warpState.active = false;
+        if (!transitionRef.current.stellarTargetId && !transitionRef.current.customPos) {
+          transitionRef.current.active = false;
+          transitionRef.current.protectUntil = undefined;
+        }
+        warpStreaksAssembly.warpStreaks.visible = false;
+        controls.enabled = curCamMode === 'orbit';
+        controls.target.copy(scratch.warpEndTarget);
+        controls.update();
+      }
+    } else {
+      if (!(isNeighborhood && nbFlyActive && nbFlyUseStreaks)) {
+        warpStreaksAssembly.warpStreaks.visible = false;
+      }
+
+      if (curCamMode === 'free' && !transitionRef.current.active) {
+        const lookAlpha = 1 - Math.exp(-24 * rawDt);
+        const angles = inputController.getLookAngles();
+        const nextYaw = angles.yaw + (angles.targetYaw - angles.yaw) * lookAlpha;
+        const nextPitch = angles.pitch + (angles.targetPitch - angles.pitch) * lookAlpha;
+        inputController.setLookAngles(nextYaw, nextPitch);
+        scratch.euler.set(nextPitch, nextYaw, 0, 'YXZ');
+        camera.quaternion.setFromEuler(scratch.euler);
+      }
+
+      const keysDown = inputController.keysDown;
+      const moveForward =
+        (keysDown.has('KeyW') || keysDown.has('ArrowUp') ? 1 : 0) -
+        (keysDown.has('KeyS') || keysDown.has('ArrowDown') ? 1 : 0);
+      const moveRight =
+        (keysDown.has('KeyD') || keysDown.has('ArrowRight') ? 1 : 0) -
+        (keysDown.has('KeyA') || keysDown.has('ArrowLeft') ? 1 : 0);
+      const moveUp =
+        (keysDown.has('KeyE') || keysDown.has('PageUp') ? 1 : 0) -
+        (keysDown.has('KeyQ') || keysDown.has('PageDown') ? 1 : 0);
+
+      const hasKeyInput = moveForward !== 0 || moveRight !== 0 || moveUp !== 0;
+
+      if (curCamMode === 'free') {
+        if (hasKeyInput) {
+          transitionRef.current.active = false;
+          const boost =
+            keysDown.has('ShiftLeft') || keysDown.has('ShiftRight')
+              ? 3.2
+              : keysDown.has('AltLeft') || keysDown.has('AltRight')
+                ? 0.25
+                : 1.0;
+
+          camera.getWorldDirection(scratch.forward);
+          scratch.right.crossVectors(scratch.forward, scratch.up);
+          if (scratch.right.lengthSq() < 1e-6) {
+            scratch.right.set(1, 0, 0);
+          } else {
+            scratch.right.normalize();
+          }
+
+          scratch.delta.set(0, 0, 0);
+          if (moveForward !== 0) scratch.delta.addScaledVector(scratch.forward, moveForward);
+          if (moveRight !== 0) scratch.delta.addScaledVector(scratch.right, moveRight);
+          if (moveUp !== 0) scratch.delta.addScaledVector(scratch.up, moveUp);
+          if (scratch.delta.lengthSq() > 0) {
+            const flyMul = isNeighborhood ? 0.035 : 1.0;
+            scratch.delta
+              .normalize()
+              .multiplyScalar(inputController.getFreeFlySpeed() * flyMul * boost);
+          }
+
+          const accelAlpha = 1 - Math.exp(-9.5 * rawDt);
+          inputController.freeVelocity.lerp(scratch.delta, accelAlpha);
+        } else {
+          const coastAlpha = 1 - Math.exp(-7.5 * rawDt);
+          inputController.freeVelocity.multiplyScalar(1 - coastAlpha);
+          if (inputController.freeVelocity.lengthSq() < 1e-5) {
+            inputController.freeVelocity.set(0, 0, 0);
+          }
+        }
+
+        if (inputController.freeVelocity.lengthSq() > 0) {
+          camera.position.addScaledVector(inputController.freeVelocity, rawDt);
+        }
+      } else if (hasKeyInput) {
+        transitionRef.current.active = false;
+        const boost = keysDown.has('ShiftLeft') || keysDown.has('ShiftRight') ? 3.0 : 1.0;
+        const minStep = isNeighborhood ? 0.14 : 8;
+        const stepScale = isNeighborhood ? 0.45 : 0.65;
+        const step =
+          Math.max(minStep, camera.position.distanceTo(controls.target) * stepScale) *
+          boost *
+          rawDt;
+
+        camera.getWorldDirection(scratch.forward);
+        scratch.right.crossVectors(scratch.forward, scratch.up);
+        if (scratch.right.lengthSq() < 1e-6) {
+          scratch.right.set(1, 0, 0);
+        } else {
+          scratch.right.normalize();
+        }
+
+        scratch.delta.set(0, 0, 0);
+        if (moveForward !== 0) scratch.delta.addScaledVector(scratch.forward, moveForward * step);
+        if (moveRight !== 0) scratch.delta.addScaledVector(scratch.right, moveRight * step);
+        if (moveUp !== 0) scratch.delta.addScaledVector(scratch.up, moveUp * step);
+
+        camera.position.add(scratch.delta);
+        controls.target.add(scratch.delta);
+      }
+
+      if (isNeighborhood && nbStage) {
+        if (waypointRequestRef.current && waypointRequestRef.current.nonce !== lastWaypointHandled) {
+          lastWaypointHandled = waypointRequestRef.current.nonce;
+          const wp = waypointRequestRef.current;
+          const wpPos = nbStage.setWaypoint(wp.raHours, wp.decDeg, wp.distanceLy);
+          const camOffset = wpPos.clone();
+          if (camOffset.lengthSq() < 0.01) camOffset.set(2.2, 1.4, 3.2);
+          else camOffset.normalize().multiplyScalar(4.2);
+          camOffset.y += 1.2;
+          transitionRef.current = {
+            active: true,
+            targetId: null,
+            stellarTargetId: null,
+            toOverview: false,
+            customTarget: wpPos,
+            customPos: wpPos.clone().add(camOffset),
+          };
+          nbFlyActive = false;
+        }
+
+        if (transitionRef.current.active) {
+          const nextKey = transitionRef.current.customPos
+            ? `wp:${lastWaypointHandled}`
+            : transitionRef.current.localBodyTargetId && transitionRef.current.stellarTargetId
+              ? `loc:${transitionRef.current.stellarTargetId}:${transitionRef.current.localBodyTargetId}`
+              : transitionRef.current.stellarTargetId
+                ? `st:${transitionRef.current.stellarTargetId}`
+                : 'overview';
+          if (!nbFlyActive || nextKey !== nbFlyTargetKey) {
+            nbFlyActive = true;
+            nbFlyElapsed = 0;
+            nbFlyTargetKey = nextKey;
+            nbFlyStartPos.copy(camera.position);
+            nbFlyStartTarget.copy(controls.target);
+
+            if (transitionRef.current.customPos) {
+              if (transitionRef.current.customTarget) {
+                nbFlyEndTarget.copy(transitionRef.current.customTarget);
+              } else {
+                nbFlyEndTarget.set(0, 0, 0);
+              }
+              nbFlyEndPos.copy(transitionRef.current.customPos);
+              nbFlyShouldChime = true;
+            } else if (transitionRef.current.localBodyTargetId && transitionRef.current.stellarTargetId) {
+              const stId = transitionRef.current.stellarTargetId;
+              const locId = transitionRef.current.localBodyTargetId;
+              if (nbStage.getLocalMemberWorldPos(stId, locId, nbFlyEndTarget)) {
+                const focusDist = nbStage.getLocalMemberFocusDistance(stId, locId);
+                scratch.vec.copy(camera.position).sub(nbFlyEndTarget);
+                if (scratch.vec.lengthSq() < 0.0001) scratch.vec.set(0.55, 0.35, 0.75);
+                scratch.vec.normalize();
+                nbFlyEndPos.copy(nbFlyEndTarget).addScaledVector(scratch.vec, focusDist);
+                nbFlyShouldChime = false;
+              } else {
+                nbFlyActive = false;
+                transitionRef.current.active = false;
+              }
+            } else if (transitionRef.current.stellarTargetId) {
+              const asm = nbStage.byId[transitionRef.current.stellarTargetId];
+              if (asm) {
+                asm.root.getWorldPosition(nbFlyEndTarget);
+                const focusDist = nbStage.getRecommendedFocusDistance(asm.entry.id);
+                scratch.vec.copy(camera.position).sub(nbFlyEndTarget);
+                if (scratch.vec.lengthSq() < 0.01) scratch.vec.set(0.55, 0.35, 0.75);
+                scratch.vec.normalize();
+                nbFlyEndPos.copy(nbFlyEndTarget).addScaledVector(scratch.vec, focusDist);
+                nbFlyShouldChime = true;
+              } else {
+                nbFlyActive = false;
+                transitionRef.current.active = false;
+              }
+            } else {
+              nbFlyEndTarget.copy(NEIGHBORHOOD_OVERVIEW_TARGET);
+              nbFlyEndPos.copy(NEIGHBORHOOD_OVERVIEW_CAM_POS);
+              nbFlyShouldChime = false;
+            }
+
+            if (nbFlyActive) {
+              nbFlyDelta.subVectors(nbFlyEndPos, nbFlyStartPos);
+              const chord = nbFlyDelta.length();
+              nbFlyDuration = transitionRef.current.localBodyTargetId
+                ? THREE.MathUtils.clamp(0.75 + chord * 0.25, 0.85, 1.4)
+                : THREE.MathUtils.clamp(1.4 + chord / 210, 1.4, 2.8);
+              nbFlyUseStreaks = chord > 65;
+
+              nbFlyCtrlPos.copy(nbFlyStartPos).addScaledVector(nbFlyDelta, 0.5);
+              if (chord > 0.5 && !transitionRef.current.localBodyTargetId) {
+                nbFlySide.crossVectors(nbFlyDelta, scratch.up);
+                if (nbFlySide.lengthSq() < 1e-4) nbFlySide.set(1, 0, 0);
+                else nbFlySide.normalize();
+                nbFlyCtrlPos.addScaledVector(scratch.up, Math.min(36, chord * 0.12));
+                nbFlyCtrlPos.addScaledVector(nbFlySide, Math.min(24, chord * 0.08));
+              }
+              nbFlyDirStart.subVectors(nbFlyStartPos, nbFlyStartTarget);
+              nbFlyStartR = Math.max(0.2, nbFlyDirStart.length());
+              if (nbFlyDirStart.lengthSq() < 1e-4) nbFlyDirStart.set(0.55, 0.35, 0.75);
+              nbFlyDirStart.normalize();
+              nbFlyDirEnd.subVectors(nbFlyEndPos, nbFlyEndTarget);
+              nbFlyEndR = Math.max(0.2, nbFlyDirEnd.length());
+              if (nbFlyDirEnd.lengthSq() < 1e-4) nbFlyDirEnd.set(0.55, 0.35, 0.75);
+              nbFlyDirEnd.normalize();
+              const radialRatio = Math.max(nbFlyStartR / nbFlyEndR, nbFlyEndR / nbFlyStartR);
+              nbFlyUseLogRadial =
+                !transitionRef.current.localBodyTargetId &&
+                nbFlyStartTarget.distanceTo(nbFlyEndTarget) < 1.2 &&
+                radialRatio > 1.8;
+            }
+          }
+
+          if (nbFlyActive) {
+            nbFlyElapsed += rawDt;
+            const u = Math.min(1, nbFlyElapsed / nbFlyDuration);
+            const eased = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+            const ome = 1 - eased;
+            if (transitionRef.current.localBodyTargetId && transitionRef.current.stellarTargetId) {
+              nbStage.getLocalMemberWorldPos(
+                transitionRef.current.stellarTargetId,
+                transitionRef.current.localBodyTargetId,
+                nbFlyEndTarget
+              );
+            }
+            controls.target.lerpVectors(nbFlyStartTarget, nbFlyEndTarget, eased);
+            if (nbFlyUseLogRadial) {
+              zoomDirScratch.lerpVectors(nbFlyDirStart, nbFlyDirEnd, eased);
+              if (zoomDirScratch.lengthSq() < 1e-6) zoomDirScratch.copy(nbFlyDirEnd);
+              zoomDirScratch.normalize();
+              const curLogR = Math.exp(
+                THREE.MathUtils.lerp(Math.log(nbFlyStartR), Math.log(nbFlyEndR), eased)
+              );
+              camera.position.copy(controls.target).addScaledVector(zoomDirScratch, curLogR);
+            } else {
+              camera.position
+                .copy(nbFlyStartPos)
+                .multiplyScalar(ome * ome)
+                .addScaledVector(nbFlyCtrlPos, 2 * ome * eased)
+                .addScaledVector(nbFlyEndPos, eased * eased);
+            }
+
+            if (nbFlyUseStreaks) {
+              camera.getWorldDirection(scratch.forward);
+              warpStreaksAssembly.updateWarpStreaks(
+                camera.position,
+                scratch.forward,
+                Math.sin(Math.PI * u) * 0.36,
+                ambientTime,
+                renderer.getPixelRatio()
+              );
+            }
+
+            if (curCamMode === 'free') {
+              camera.lookAt(controls.target);
+              inputController.syncLookAnglesFromCamera();
+            }
+            if (u >= 1) {
+              nbFlyActive = false;
+              nbFlyUseStreaks = false;
+              nbFlyTargetKey = '';
+              transitionRef.current.active = false;
+              transitionRef.current.stellarTargetId = null;
+              transitionRef.current.localBodyTargetId = null;
+              transitionRef.current.customPos = null;
+              transitionRef.current.customTarget = null;
+              transitionRef.current.protectUntil = undefined;
+              if (nbFlyShouldChime) {
+                stellarAudio.playFlyToChime();
+              }
+            }
+          }
+        } else {
+          nbFlyActive = false;
+          nbFlyTargetKey = '';
+          const curStId = propsRef.current.selectedStellarId;
+          const curLocId = propsRef.current.selectedLocalBodyId;
+          if (curStId && curLocId && nbStage.getLocalMemberWorldPos(curStId, curLocId, nbWorldMemberScratch)) {
+            const locKey = `${curStId}:${curLocId}`;
+            if (trackedLocalBodyKey === locKey) {
+              scratch.delta.subVectors(nbWorldMemberScratch, nbWorldPrevMemberScratch);
+              if (curCamMode === 'orbit') {
+                controls.target.add(scratch.delta);
+                camera.position.add(scratch.delta);
+              }
+            } else {
+              controls.target.lerp(nbWorldMemberScratch, 1 - Math.exp(-8 * rawDt));
+            }
+            trackedLocalBodyKey = locKey;
+          } else {
+            trackedLocalBodyKey = null;
+            if (curStId && curCamMode === 'orbit' && nbStage.byId[curStId]) {
+              nbStage.byId[curStId].root.getWorldPosition(nbWorldMemberScratch);
+              if (camera.position.distanceTo(nbWorldMemberScratch) <= CLUSTER_ESCAPE_RADIUS_LY) {
+                controls.target.lerp(nbWorldMemberScratch, 1 - Math.exp(-6 * rawDt));
+              }
+            }
+          }
+          if (curCamMode === 'orbit' && nbControls.cameraDrift > 0.001 && !hasKeyInput && !curLocId) {
+            scratch.delta.subVectors(camera.position, controls.target);
+            const driftDist = scratch.delta.length();
+            // Smoothly taper idle orbit drift at large zoom-out radii so huge lever arms don't jitter damping
+            const distAtten = 1.0 - THREE.MathUtils.smoothstep(driftDist, 120, 650);
+            if (distAtten > 0.01) {
+              const angle = rawDt * nbControls.cameraDrift * 0.25 * distAtten;
+              const cosA = Math.cos(angle);
+              const sinA = Math.sin(angle);
+              const nx = scratch.delta.x * cosA - scratch.delta.z * sinA;
+              const nz = scratch.delta.x * sinA + scratch.delta.z * cosA;
+              scratch.delta.x = nx;
+              scratch.delta.z = nz;
+              camera.position.copy(controls.target).add(scratch.delta);
+            }
+          }
+        }
+      } else if (transitionRef.current.active && transitionRef.current.customPos) {
+        nbFlyActive = false;
+        const anchor = isTon618
+          ? TON618_WORLD_POS
+          : isExoticHero
+            ? getExoticHeroStageSpec(curViewMode).stagePos
+            : isGalaxy
+              ? MILKY_WAY_TARGET
+              : solarGroup.position;
+        scratch.warpA.copy(anchor);
+        if (transitionRef.current.customTarget) {
+          scratch.warpA.add(transitionRef.current.customTarget);
+        }
+        scratch.camPos.copy(transitionRef.current.customPos).add(anchor);
+        const dampAlpha = 1 - Math.exp(-5.0 * rawDt);
+        if (curCamMode === 'orbit') {
+          controls.target.lerp(scratch.warpA, dampAlpha);
+          camera.position.lerp(scratch.camPos, dampAlpha);
+          if (camera.position.distanceTo(scratch.camPos) < 0.25) {
+            transitionRef.current.active = false;
+          }
+        } else {
+          camera.position.lerp(scratch.camPos, dampAlpha);
+          camera.lookAt(scratch.warpA);
+          inputController.syncLookAnglesFromCamera();
+          if (camera.position.distanceTo(scratch.camPos) < 0.35) {
+            transitionRef.current.active = false;
+          }
+        }
+      } else if (curSelected) {
+        getBodyWorldPos(curSelected, scratch.target);
+
+        if (trackedId === curSelected && !transitionRef.current.active) {
+          scratch.delta.subVectors(scratch.target, scratch.prevFocus);
+          if (curCamMode === 'orbit') {
+            controls.target.add(scratch.delta);
+            camera.position.add(scratch.delta);
+          } else if (
+            camera.position.distanceTo(scratch.target) <
+            Math.max(12, getRecommendedFocusDistance(curSelected) * 2.5)
+          ) {
+            camera.position.add(scratch.delta);
+          }
+        }
+        trackedId = curSelected;
+
+        if (transitionRef.current.active && transitionRef.current.targetId === curSelected) {
+          const camDist = getRecommendedFocusDistance(curSelected);
+          if (curSelected === 'ton618') {
+            scratch.camPos.copy(TON618_HERO_CAM_POS);
+          } else if (isExoticHero && curSelected === curViewMode) {
+            const hSpec = getExoticHeroStageSpec(curViewMode);
+            scratch.camPos.copy(hSpec.stagePos).add(hSpec.heroCamOffset);
+          } else {
+            if (curSelected === 'sun') {
+              // Fly along the camera's current line of sight toward the Sun so zooming feels natural
+              scratch.vec.copy(camera.position).sub(scratch.target);
+              if (scratch.vec.lengthSq() < 0.04) {
+                scratch.vec.set(0.6, 0.38, 0.85);
+              }
+              scratch.vec.normalize();
+            } else if (curSelected === 'sagittarius-a') {
+              scratch.vec.set(0.6, 0.38, 0.85).normalize();
+            } else if (curSelected === 'asteroid-belt' || curSelected === 'kuiper-belt') {
+              scratch.vec.set(0.25, 0.28, 0.92).normalize();
+            } else {
+              scratch.vec
+                .copy(scratch.target)
+                .sub(isGalaxy ? MILKY_WAY_TARGET : solarGroup.position)
+                .normalize();
+              if (scratch.vec.lengthSq() < 0.01) scratch.vec.set(0, 0, 1);
+              scratch.vec2
+                .set(
+                  scratch.vec.x * 0.72 - scratch.vec.z * 0.69,
+                  0.36,
+                  scratch.vec.x * 0.69 + scratch.vec.z * 0.72
+                )
+                .normalize();
+              scratch.vec.copy(scratch.vec2);
+            }
+            scratch.camPos.copy(scratch.target).addScaledVector(scratch.vec, camDist);
+          }
+
+          if (curCamMode === 'orbit') {
+            // Logarithmic radial distance damping yields steady optical growth/shrinkage as you approach or recede
+            const targetAlpha = 1 - Math.exp(-5.4 * rawDt);
+            const dirAlpha = 1 - Math.exp(-5.0 * rawDt);
+            zoomNextTargetScratch.copy(controls.target).lerp(scratch.target, targetAlpha);
+            zoomDirScratch.subVectors(camera.position, controls.target);
+            const curRadius = Math.max(0.4, zoomDirScratch.length());
+            if (curRadius < 1e-4) zoomDirScratch.set(0.6, 0.38, 0.85);
+            zoomDirScratch.normalize();
+
+            zoomTargetDirScratch.subVectors(scratch.camPos, scratch.target);
+            const desiredRadius = Math.max(0.4, zoomTargetDirScratch.length());
+            if (desiredRadius < 1e-4) zoomTargetDirScratch.set(0.6, 0.38, 0.85);
+            zoomTargetDirScratch.normalize();
+
+            zoomDirScratch.lerp(zoomTargetDirScratch, dirAlpha).normalize();
+            const nextRadius = Math.exp(
+              THREE.MathUtils.damp(Math.log(curRadius), Math.log(desiredRadius), 3.6, rawDt)
+            );
+            controls.target.copy(zoomNextTargetScratch);
+            camera.position.copy(controls.target).addScaledVector(zoomDirScratch, nextRadius);
+
+            if (
+              controls.target.distanceTo(scratch.target) < 0.03 &&
+              camera.position.distanceTo(scratch.camPos) < 0.08
+            ) {
+              transitionRef.current.active = false;
+            }
+          } else {
+            const dampAlpha = 1 - Math.exp(-4.2 * rawDt);
+            camera.position.lerp(scratch.camPos, dampAlpha);
+            camera.lookAt(scratch.target);
+            inputController.syncLookAnglesFromCamera();
+            if (camera.position.distanceTo(scratch.camPos) < 0.15) {
+              transitionRef.current.active = false;
+            }
+          }
+        }
+      } else {
+        trackedId = null;
+        if (transitionRef.current.active && transitionRef.current.toOverview) {
+          const targetCenter = isTon618
+            ? TON618_WORLD_POS
+            : isExoticHero
+              ? getExoticHeroStageSpec(curViewMode).stagePos
+              : isGalaxy
+                ? MILKY_WAY_TARGET
+                : solarGroup.position;
+          if (isTon618) {
+            scratch.camPos.copy(TON618_HERO_CAM_POS);
+          } else if (isExoticHero) {
+            const hSpec = getExoticHeroStageSpec(curViewMode);
+            scratch.camPos.copy(hSpec.stagePos).add(hSpec.heroCamOffset);
+          } else {
+            scratch.camPos.copy(isGalaxy ? MILKY_WAY_CAM_POS : OVERVIEW_CAM_POS);
+            if (!isGalaxy) scratch.camPos.add(solarGroup.position);
+          }
+
+          if (curCamMode === 'orbit') {
+            // Pull back along a logarithmic radius curve so moving away shrinks the Sun realistically
+            const targetAlpha = 1 - Math.exp(-4.8 * rawDt);
+            const dirAlpha = 1 - Math.exp(-3.8 * rawDt);
+            zoomNextTargetScratch.copy(controls.target).lerp(targetCenter, targetAlpha);
+            zoomDirScratch.subVectors(camera.position, controls.target);
+            const curRadius = Math.max(0.5, zoomDirScratch.length());
+            if (curRadius < 1e-4) zoomDirScratch.copy(OVERVIEW_CAM_POS);
+            zoomDirScratch.normalize();
+
+            zoomTargetDirScratch.subVectors(scratch.camPos, targetCenter);
+            const desiredRadius = Math.max(0.5, zoomTargetDirScratch.length());
+            zoomTargetDirScratch.normalize();
+
+            zoomDirScratch.lerp(zoomTargetDirScratch, dirAlpha).normalize();
+            const nextRadius = Math.exp(
+              THREE.MathUtils.damp(Math.log(curRadius), Math.log(desiredRadius), 2.8, rawDt)
+            );
+            controls.target.copy(zoomNextTargetScratch);
+            camera.position.copy(controls.target).addScaledVector(zoomDirScratch, nextRadius);
+
+            if (
+              controls.target.distanceTo(targetCenter) < 0.1 &&
+              camera.position.distanceTo(scratch.camPos) < 0.35
+            ) {
+              transitionRef.current.active = false;
+            }
+          } else {
+            const dampAlpha = 1 - Math.exp(-3.6 * rawDt);
+            camera.position.lerp(scratch.camPos, dampAlpha);
+            camera.lookAt(targetCenter);
+            inputController.syncLookAnglesFromCamera();
+            if (camera.position.distanceTo(scratch.camPos) < 0.45) {
+              transitionRef.current.active = false;
+            }
+          }
+        }
+      }
+
+      if (curCamMode === 'orbit') {
+        controls.update();
+      }
+    }
+
+    // Unified Seamless Zoom Boundary Crossing + Silent Sol Lock Release + Neighbor Cluster Capture/Release
+    if (
+      now > handoffCooldownUntil &&
+      !warpState.active &&
+      !transitionRef.current.active &&
+      !nbFlyActive
+    ) {
+      if (curViewMode === 'solar') {
+        const camDistToSun = handoffDirScratch
+          .subVectors(camera.position, solarGroup.position)
+          .length();
+        const movingOutward = prevSolarCamDist > 0 && camDistToSun > prevSolarCamDist + 0.05;
+        prevSolarCamDist = camDistToSun;
+        prevNbCamDist = 0;
+
+        // Silently release planet selection lock when exiting the Solar System past Overview/Termination Shock
+        if (camDistToSun > 245 && !solLockReleasedOuter && propsRef.current.selectedId !== null) {
+          solLockReleasedOuter = true;
+          trackedId = null;
+          propsRef.current.onSelectBody(null);
+        } else if (camDistToSun <= 215) {
+          solLockReleasedOuter = false;
+        }
+        if (camDistToSun > 245 && propsRef.current.selectedId === null && curCamMode === 'orbit') {
+          controls.target.lerp(solarGroup.position, 1 - Math.exp(-5.0 * rawDt));
+        }
+
+        if (movingOutward && camDistToSun >= SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD) {
+          if (handoffDirScratch.lengthSq() < 1e-4) handoffDirScratch.set(0.4, 0.35, 0.85);
+          handoffDirScratch.normalize();
+          const maxEntryDist = SOLAR_TO_NEIGHBORHOOD_ZOOM_THRESHOLD * 1.12;
+          if (camDistToSun > maxEntryDist) {
+            camera.position.copy(solarGroup.position).addScaledVector(handoffDirScratch, maxEntryDist);
+          }
+          pendingZoomLog = THREE.MathUtils.clamp(pendingZoomLog, -0.45, 0.45);
+          const dirVec = { x: handoffDirScratch.x, y: handoffDirScratch.y, z: handoffDirScratch.z };
+          seamlessHandoffRef.current = {
+            active: true,
+            toStage: 'neighborhood',
+            dirVec,
+            targetStellarId: null,
+            preserveView: true,
+          };
+          handoffCooldownUntil = now + 150;
+          propsRef.current.onSolarBridgeHandoff?.('neighborhood', dirVec, null, true);
+        }
+      } else if (curViewMode === 'neighborhood' && nbStage) {
+        const curStellar = propsRef.current.selectedStellarId;
+        const camDistSol = camera.position.length();
+        const movingInwardToSol = prevNbCamDist > 0 && camDistSol < prevNbCamDist - 0.002;
+        const movingOutFromSol = prevNbCamDist > 0 && camDistSol > prevNbCamDist + 0.002;
+        prevNbCamDist = camDistSol;
+        prevSolarCamDist = 0;
+
+        const nearSolAnchor = curCamMode === 'free' || controls.target.length() < 1.6;
+        if (
+          movingInwardToSol &&
+          nearSolAnchor &&
+          camDistSol < NEIGHBORHOOD_TO_SOLAR_ZOOM_THRESHOLD
+        ) {
+          handoffDirScratch.copy(camera.position);
+          if (handoffDirScratch.lengthSq() < 1e-4) handoffDirScratch.set(0.4, 0.35, 0.85);
+          handoffDirScratch.normalize();
+          const minReturnDist = NEIGHBORHOOD_TO_SOLAR_ZOOM_THRESHOLD * 0.92;
+          if (camDistSol < minReturnDist) {
+            camera.position.copy(handoffDirScratch).multiplyScalar(minReturnDist);
+          }
+          pendingZoomLog = THREE.MathUtils.clamp(pendingZoomLog, -0.45, 0.45);
+          const dirVec = { x: handoffDirScratch.x, y: handoffDirScratch.y, z: handoffDirScratch.z };
+          seamlessHandoffRef.current = {
+            active: true,
+            toStage: 'solar',
+            dirVec,
+            targetStellarId: null,
+            preserveView: true,
+          };
+          handoffCooldownUntil = now + 150;
+          propsRef.current.onSolarBridgeHandoff?.('solar', dirVec, null, true);
+        } else if (curStellar === 'sol') {
+          if (movingOutFromSol && camDistSol > CLUSTER_ESCAPE_RADIUS_LY) {
+            lastCapturedClusterId = null;
+            propsRef.current.onAutoCaptureStellar?.(null);
+          }
+          prevClusterDist = camDistSol;
+        } else if (curStellar) {
+          const asm = nbStage.byId[curStellar];
+          if (asm) {
+            asm.root.getWorldPosition(nbWorldMemberScratch);
+            const distToCluster = camera.position.distanceTo(nbWorldMemberScratch);
+            if (prevClusterStellarId !== curStellar) {
+              prevClusterStellarId = curStellar;
+              prevClusterDist = distToCluster;
+            } else {
+              const movingOutFromCluster = prevClusterDist > 0 && distToCluster > prevClusterDist + 0.005;
+              prevClusterDist = distToCluster;
+              if (movingOutFromCluster && distToCluster > CLUSTER_ESCAPE_RADIUS_LY) {
+                lastCapturedClusterId = null;
+                prevClusterStellarId = null;
+                propsRef.current.onAutoCaptureStellar?.(null);
+              }
+            }
+          }
+        } else if (
+          !curStellar &&
+          camDistSol > 1.85 &&
+          (curCamMode === 'free' || controls.target.lengthSq() > 0.64)
+        ) {
+          prevClusterStellarId = null;
+          let nearestId: string | null = null;
+          let nearestDist = CLUSTER_CAPTURE_RADIUS_LY;
+          for (const asm of nbStage.assemblies) {
+            if (asm.entry.id === 'sol') continue;
+            asm.root.getWorldPosition(nbWorldMemberScratch);
+            const d = camera.position.distanceTo(nbWorldMemberScratch);
+            if (d < nearestDist) {
+              nearestDist = d;
+              nearestId = asm.entry.id;
+            }
+          }
+          if (nearestId) {
+            lastCapturedClusterId = nearestId;
+            prevClusterDist = nearestDist;
+            propsRef.current.onAutoCaptureStellar?.(nearestId);
+          } else {
+            lastCapturedClusterId = null;
+            prevClusterDist = 0;
+          }
+        } else if (
+          !curStellar &&
+          movingInwardToSol &&
+          camDistSol >= NEIGHBORHOOD_TO_SOLAR_ZOOM_THRESHOLD &&
+          camDistSol <= CLUSTER_CAPTURE_RADIUS_LY
+        ) {
+          lastCapturedClusterId = 'sol';
+          prevClusterDist = camDistSol;
+          propsRef.current.onAutoCaptureStellar?.('sol');
+        } else {
+          prevClusterDist = 0;
+        }
+      } else {
+        prevSolarCamDist = 0;
+        prevNbCamDist = 0;
+        prevClusterDist = 0;
+      }
+    } else {
+      prevSolarCamDist = 0;
+      prevNbCamDist = 0;
+      prevClusterDist = 0;
+    }
+
+    if (starfield.points.visible) {
+      const parallaxGain =
+        curViewMode === 'solar' && !isWarping
+          ? THREE.MathUtils.smoothstep(solarCamDistSun, 360, 740)
+          : 1.0;
+      starfield.update(
+        camera.position,
+        scratch.starAnchorPos,
+        ambientTime,
+        themeIntensity,
+        renderer.getPixelRatio(),
+        parallaxGain
+      );
+    }
+    renderFrame();
+
+    if (exportPngNonceRef.current !== lastExportPngHandled) {
+      lastExportPngHandled = exportPngNonceRef.current;
+      try {
+        const dataUrl = renderer.domElement.toDataURL('image/png');
+        const link = document.createElement('a');
+        link.download = `helios-${curViewMode}-${Date.now()}.png`;
+        link.href = dataUrl;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } catch {
+        // Safe fallback if canvas tainted
+      }
+    }
+
+    projectAllLabels(
+      curSelected,
+      hoveredId,
+      labelsVis,
+      curViewMode,
+      constellationsOpacity,
+      warpState,
+      hoveredStellarId,
+      hoveredBridgeId,
+      hoveredCloudId
+    );
+
+    if (now - lastHudEmit >= 250) {
+      lastHudEmit = now;
+      for (const pId of PLANET_ORDER) {
+        if (latestStates[pId]) {
+          latestPhysics[pId] = computeBodyAstrophysics(pId, latestStates[pId], latestStates);
+        }
+      }
+      if (latestStates.comet) {
+        latestPhysics.comet = computeBodyAstrophysics('comet', latestStates.comet, latestStates);
+      }
+      latestBarycenter = computeSolarBarycenterOffset(latestStates);
+      camera.getWorldDirection(scratch.forward);
+      const azDeg = (Math.atan2(scratch.forward.x, -scratch.forward.z) * 180) / Math.PI;
+      const elDeg = (Math.asin(Math.max(-1, Math.min(1, scratch.forward.y))) * 180) / Math.PI;
+      emitTick({
+        julianDate: simJd,
+        utcDate: julianDateToDate(simJd),
+        planetStates: { ...latestStates },
+        planetaryPhysics: { ...latestPhysics },
+        barycenterOffset: latestBarycenter,
+        galacticState: curGalState,
+        exoticStates: { ...latestExoticStates },
+        matrixProbe: latestMatrixProbe,
+        cameraAzimuthDeg: azDeg,
+        cameraElevationDeg: elDeg,
+        cameraDistanceUnits: camera.position.length(),
+      });
+    }
+
+      consecutiveFrameErrors = 0;
+    } catch (err) {
+      consecutiveFrameErrors++;
+      if (consecutiveFrameErrors === 1) {
+        console.error('[simulationTick] Frame error recovered:', err);
+      }
+      if (consecutiveFrameErrors >= 10) {
+        console.error('[simulationTick] Stopping loop after repeated frame errors:', err);
+        disposed = true;
+        return;
+      }
+    }
+
+    if (!disposed) {
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    }
+  }
+
+  const onVisibilityChange = () => {
+    isTabHidden = document.hidden;
+    if (!isTabHidden && !disposed) {
+      lastTime = performance.now();
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      frameId = requestAnimationFrame(tick);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  if (isSoftwareGl) {
+    renderFrame();
+    projectAllLabels(
+      propsRef.current.selectedId,
+      null,
+      propsRef.current.showLabels,
+      propsRef.current.viewMode,
+      constellationsOpacity,
+      warpState
+    );
+    afterDraw(tick);
+  } else {
+    frameId = requestAnimationFrame(tick);
+  }
+
+  return () => {
+    disposed = true;
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    cancelAnimationFrame(frameId);
+    clearTimeout(frameId);
+  };
+}
